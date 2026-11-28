@@ -4,6 +4,11 @@ import { useDashboard } from '../../pages/Dashboard/context/DashboardContext';
 import { useAuth } from '../../context/AuthContext';
 import UserProfileDropdown from '../common/UserProfileDropdown';
 import {
+  resolveNotificationDestination,
+  isNotificationUnread,
+  formatNotificationTitle,
+} from '../../utils/notificationNav';
+import {
   Building2,
   Users,
   Radio,
@@ -300,9 +305,11 @@ export const TopHeader = ({ isFloatingCanvas = false, currentPath = '/dashboard'
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('touchstart', handleClickOutside);
     document.addEventListener('keydown', handleKeyDown);
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('touchstart', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, []);
@@ -992,6 +999,8 @@ export const TopHeader = ({ isFloatingCanvas = false, currentPath = '/dashboard'
             onClick={() => setIsNotifPopoverOpen(!isNotifPopoverOpen)}
             title={t('header.notificationsLabel')}
             aria-label={t('header.notificationsLabel')}
+            aria-expanded={isNotifPopoverOpen}
+            aria-haspopup="dialog"
             style={{
               ...getHeaderIconBtnStyle(isNotificationsActive),
               position: 'relative',
@@ -1024,18 +1033,22 @@ export const TopHeader = ({ isFloatingCanvas = false, currentPath = '/dashboard'
 
           {isNotifPopoverOpen && (
             <div
+              className="topheader-notif-popover"
+              role="dialog"
+              aria-label={t('header.notificationsLabel')}
               style={{
                 position: 'absolute',
                 top: '100%',
                 right: 0,
                 marginTop: '8px',
-                width: '320px',
+                width: '336px',
                 maxWidth: 'calc(100vw - 24px)',
                 backgroundColor: '#FFFFFF',
                 border: '1px solid var(--dash-border)',
                 borderRadius: 'var(--dash-radius-md)',
                 boxShadow: 'var(--dash-shadow-dropdown)',
                 zIndex: 60,
+                overflow: 'hidden',
               }}
             >
               <div
@@ -1043,6 +1056,8 @@ export const TopHeader = ({ isFloatingCanvas = false, currentPath = '/dashboard'
                   padding: '12px 16px',
                   borderBottom: '1px solid var(--dash-border)',
                   display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '8px',
                   alignItems: 'center',
                   justifyContent: 'space-between',
                 }}
@@ -1052,6 +1067,7 @@ export const TopHeader = ({ isFloatingCanvas = false, currentPath = '/dashboard'
                 </span>
                 {unreadNotifsCount > 0 && (
                   <button
+                    type="button"
                     onClick={markAllNotificationsRead}
                     style={{
                       background: 'none',
@@ -1067,44 +1083,115 @@ export const TopHeader = ({ isFloatingCanvas = false, currentPath = '/dashboard'
                 )}
               </div>
 
-              <div style={{ maxHeight: '300px', overflowY: 'auto' }}>
-                {notifications.map((n) => (
+              <div className="topheader-notif-list" style={{ maxHeight: '320px', overflowY: 'auto' }}>
+                {notifications.length === 0 ? (
                   <div
-                    key={n.id}
-                    onClick={() => {
-                      setIsNotifPopoverOpen(false);
-                      if (!n.read && toggleNotificationRead) toggleNotificationRead(n.id, true);
-                      const dest = n.link || n.actionPath;
-                      if (onNavigate && dest) onNavigate(dest);
-                    }}
+                    className="topheader-notif-empty"
                     style={{
-                      padding: '12px 16px',
-                      borderBottom: '1px solid var(--dash-border)',
-                      backgroundColor: n.unread
-                        ? n.severity === 'CRITICAL'
-                          ? '#FFF1F2'
-                          : 'var(--dash-mint-50)'
-                        : 'transparent',
-                      borderLeft: n.unread && n.severity === 'CRITICAL' ? '3px solid #DC2626' : '3px solid transparent',
-                      cursor: 'pointer',
-                      transition: 'background-color 0.15s ease',
+                      padding: '28px 16px',
+                      textAlign: 'center',
+                      color: 'var(--dash-text-muted)',
+                      fontSize: '0.8125rem',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      gap: '8px',
                     }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '4px' }}>
-                      <span style={{ fontWeight: 600, fontSize: '0.8125rem', color: 'var(--dash-text-primary)' }}>
-                        {n.title}
-                      </span>
-                      <span style={{ fontSize: '0.6875rem', color: 'var(--dash-text-muted)' }}>{n.time}</span>
-                    </div>
-                    <p style={{ fontSize: '0.75rem', color: 'var(--dash-text-secondary)', lineHeight: 1.4, margin: 0 }}>
-                      {n.desc}
-                    </p>
+                    <Bell size={22} color="#94A3B8" />
+                    <span>{t('header.emptyNotifications')}</span>
                   </div>
-                ))}
+                ) : (
+                  notifications.map((n) => {
+                    const isUnread = isNotificationUnread(n);
+                    const handleSelectNotification = () => {
+                      setIsNotifPopoverOpen(false);
+                      if (isUnread && toggleNotificationRead) {
+                        toggleNotificationRead(n.id, true);
+                      }
+                      const dest = resolveNotificationDestination(n, '/dashboard/notifications');
+                      if (onNavigate && dest) onNavigate(dest);
+                    };
+
+                    return (
+                      <div
+                        key={n.id}
+                        role="button"
+                        tabIndex={0}
+                        onClick={handleSelectNotification}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            handleSelectNotification();
+                          }
+                        }}
+                        className="topheader-notif-item"
+                        style={{
+                          padding: '12px 14px',
+                          borderBottom: '1px solid var(--dash-border)',
+                          backgroundColor: isUnread
+                            ? n.severity === 'CRITICAL'
+                              ? '#FFF1F2'
+                              : 'var(--dash-mint-50)'
+                            : 'transparent',
+                          borderLeft: isUnread && n.severity === 'CRITICAL' ? '3px solid #DC2626' : '3px solid transparent',
+                          cursor: 'pointer',
+                          transition: 'background-color 0.15s ease',
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            justifyContent: 'space-between',
+                            gap: '8px',
+                            marginBottom: '4px',
+                          }}
+                        >
+                          <span
+                            style={{
+                              fontWeight: isUnread ? 700 : 600,
+                              fontSize: '0.8125rem',
+                              color: 'var(--dash-text-primary)',
+                              flex: 1,
+                              minWidth: 0,
+                              overflowWrap: 'anywhere',
+                              lineHeight: 1.35,
+                            }}
+                          >
+                            {formatNotificationTitle(n.title)}
+                          </span>
+                          <span
+                            style={{
+                              fontSize: '0.6875rem',
+                              color: 'var(--dash-text-muted)',
+                              flexShrink: 0,
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {n.time}
+                          </span>
+                        </div>
+                        <p
+                          style={{
+                            fontSize: '0.75rem',
+                            color: 'var(--dash-text-secondary)',
+                            lineHeight: 1.45,
+                            margin: 0,
+                            overflowWrap: 'anywhere',
+                          }}
+                        >
+                          {n.desc || n.message}
+                        </p>
+                      </div>
+                    );
+                  })
+                )}
               </div>
 
-              <div style={{ padding: '8px', textAlign: 'center', borderTop: '1px solid var(--dash-border)' }}>
+              <div style={{ padding: '10px 8px', textAlign: 'center', borderTop: '1px solid var(--dash-border)' }}>
                 <button
+                  type="button"
                   onClick={() => {
                     setIsNotifPopoverOpen(false);
                     if (onNavigate) onNavigate('/dashboard/notifications');
@@ -1113,8 +1200,8 @@ export const TopHeader = ({ isFloatingCanvas = false, currentPath = '/dashboard'
                     background: 'none',
                     border: 'none',
                     color: 'var(--dash-primary)',
-                    fontSize: '0.75rem',
-                    fontWeight: 600,
+                    fontSize: '0.78rem',
+                    fontWeight: 700,
                     cursor: 'pointer',
                   }}
                 >

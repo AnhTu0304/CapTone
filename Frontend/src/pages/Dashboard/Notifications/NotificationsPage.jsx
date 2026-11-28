@@ -14,6 +14,11 @@ import {
   Inbox
 } from 'lucide-react';
 import { NOTIFICATION_TYPES, NOTIFICATION_SEVERITIES } from '../../../mocks/notificationMockData';
+import {
+  resolveNotificationDestination,
+  isNotificationUnread,
+  formatNotificationTitle,
+} from '../../../utils/notificationNav';
 
 const EMPTY_NOTIFICATIONS = [];
 
@@ -26,12 +31,13 @@ export const NotificationsPage = () => {
   const notifications = dashboard?.notifications || EMPTY_NOTIFICATIONS;
   const toggleNotificationRead = dashboard?.toggleNotificationRead || (() => {});
   const markAllNotificationsRead = dashboard?.markAllNotificationsRead || (() => {});
-  const unreadCount = dashboard?.unreadNotifsCount ?? notifications.filter((n) => n.unread || !n.read).length;
+  const unreadCount = dashboard?.unreadNotifsCount ?? notifications.filter((n) => isNotificationUnread(n)).length;
 
   // Filter States
   const [statusFilter, setStatusFilter] = useState('ALL'); // 'ALL' | 'UNREAD' | 'READ'
   const [typeFilter, setTypeFilter] = useState('ALL'); // 'ALL' | 'INFRASTRUCTURE' | 'SELF_HEALING' | 'SECURITY' | 'SYSTEM'
   const [pageSize, setPageSize] = useState(6);
+  const [expandedNotifId, setExpandedNotifId] = useState(null);
 
   // Filter logic
   const filteredNotifications = useMemo(() => {
@@ -140,7 +146,7 @@ export const NotificationsPage = () => {
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+        <div className="notif-header-actions" style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
           <button
             type="button"
             onClick={triggerRefresh}
@@ -192,7 +198,7 @@ export const NotificationsPage = () => {
       </div>
 
       {/* Hàng 3 Thẻ KPI Tóm Tắt Thông Báo */}
-      <div className="dash-grid-3" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '12px' }}>
+      <div className="dash-grid-3 notif-kpi-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '12px' }}>
         <div style={{ backgroundColor: '#FFFFFF', border: '1px solid rgba(226, 232, 240, 0.95)', borderTop: '2.5px solid #059669', borderRadius: '12px', padding: '11px 14px', boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>
@@ -237,7 +243,7 @@ export const NotificationsPage = () => {
 
       {/* Filter Controls Row */}
       <div
-        className="dash-card"
+        className="dash-card notif-filter-bar"
         style={{
           padding: '12px 16px',
           backgroundColor: '#FFFFFF',
@@ -252,11 +258,11 @@ export const NotificationsPage = () => {
         }}
       >
         {/* Status Tabs: All, Unread, Read */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+        <div className="notif-status-filter-group" style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
           <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#64748B', textTransform: 'uppercase' }}>
             {t('notifications.filters.statusLabel')}
           </span>
-          <div style={{ display: 'inline-flex', gap: '3px', padding: '3px', backgroundColor: '#F1F5F9', border: '1px solid #E2E8F0', borderRadius: '10px' }}>
+          <div className="notif-status-tabs" style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '3px', padding: '3px', backgroundColor: '#F1F5F9', border: '1px solid #E2E8F0', borderRadius: '10px' }}>
             {[
               { key: 'ALL', label: t('notifications.filters.statusAll') },
               { key: 'UNREAD', label: t('notifications.filters.statusUnread', { count: unreadCount }) },
@@ -288,7 +294,7 @@ export const NotificationsPage = () => {
         </div>
 
         {/* Type Category Filter Chips */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+        <div className="notif-type-chips" style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
           <span style={{ fontSize: '0.72rem', fontWeight: 700, color: '#64748B', textTransform: 'uppercase' }}>
             {t('notifications.filters.typeLabel')}
           </span>
@@ -359,13 +365,35 @@ export const NotificationsPage = () => {
             </div>
           ) : (
             visibleNotifications.map((n) => {
-              const isRead = n.read ?? !n.unread;
+              const isRead = !isNotificationUnread(n);
               const severityMeta = getSeverityBadge(n.severity);
               const typeIcon = getTypeIcon(n.type || n.category);
+              const destination = resolveNotificationDestination(n, null);
+              const isExpanded = expandedNotifId === n.id;
+
+              const handleCardClick = () => {
+                if (!isRead) toggleNotificationRead(n.id, true);
+                if (destination && onNavigate) {
+                  onNavigate(destination);
+                } else {
+                  setExpandedNotifId((prev) => (prev === n.id ? null : n.id));
+                }
+              };
 
               return (
                 <div
                   key={n.id}
+                  data-testid={`notif-card-${n.id}`}
+                  className="notif-item-card"
+                  role="button"
+                  tabIndex={0}
+                  onClick={handleCardClick}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handleCardClick();
+                    }
+                  }}
                   style={{
                     padding: '20px 24px',
                     borderBottom: '1px solid var(--dash-border)',
@@ -379,11 +407,12 @@ export const NotificationsPage = () => {
                     alignItems: 'flex-start',
                     justifyContent: 'space-between',
                     gap: '16px',
+                    cursor: 'pointer',
                     transition: 'background-color 0.15s ease',
                   }}
                 >
                   {/* Left: Icon, Details, Tags */}
-                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: '16px', flex: 1 }}>
+                  <div className="notif-item-content" style={{ display: 'flex', alignItems: 'flex-start', gap: '16px', flex: 1, minWidth: 0 }}>
                     <div
                       style={{
                         width: '40px',
@@ -400,7 +429,7 @@ export const NotificationsPage = () => {
                       {typeIcon}
                     </div>
 
-                    <div style={{ flex: 1 }}>
+                    <div className="notif-item-text" style={{ flex: 1, minWidth: 0 }}>
                       {/* Top Meta: Type, Severity, Time, Unread Indicator */}
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px', flexWrap: 'wrap' }}>
                         <span
@@ -459,30 +488,39 @@ export const NotificationsPage = () => {
                           fontWeight: isRead ? 600 : 700,
                           color: 'var(--dash-text-primary)',
                           margin: '0 0 4px 0',
+                          overflowWrap: 'anywhere',
                         }}
                       >
-                        {(n.title || '').replace(/\[INC-[A-Za-z0-9_-]+\]\s*/gi, '').trim()}
+                        {formatNotificationTitle(n.title)}
                       </h4>
 
                       {/* Message Body */}
-                      <p style={{ fontSize: '0.8125rem', color: 'var(--dash-text-secondary)', margin: '0 0 8px 0', lineHeight: 1.5 }}>
+                      <p
+                        style={{
+                          fontSize: '0.8125rem',
+                          color: 'var(--dash-text-secondary)',
+                          margin: '0 0 8px 0',
+                          lineHeight: 1.5,
+                          overflowWrap: 'anywhere',
+                        }}
+                      >
                         {n.message || n.desc}
                       </p>
 
                       {/* Metadata Chips if available */}
-                      {n.metadata && (
+                      {(n.metadata || isExpanded) && (
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                          {n.metadata.cluster && (
+                          {n.metadata?.cluster && (
                             <span style={{ fontSize: '0.6875rem', color: 'var(--dash-text-muted)', fontFamily: 'var(--font-mono)', backgroundColor: 'var(--dash-bg-canvas)', padding: '2px 6px', borderRadius: '4px' }}>
                               {t('notifications.item.clusterMeta', { cluster: n.metadata.cluster })}
                             </span>
                           )}
-                          {n.metadata.resource && (
+                          {n.metadata?.resource && (
                             <span style={{ fontSize: '0.6875rem', color: 'var(--dash-text-muted)', fontFamily: 'var(--font-mono)', backgroundColor: 'var(--dash-bg-canvas)', padding: '2px 6px', borderRadius: '4px' }}>
                               {t('notifications.item.resourceMeta', { resource: n.metadata.resource })}
                             </span>
                           )}
-                          {n.metadata.mttr && (
+                          {n.metadata?.mttr && (
                             <span style={{ fontSize: '0.6875rem', color: '#059669', fontWeight: 600, backgroundColor: '#ECFDF5', padding: '2px 6px', borderRadius: '4px' }}>
                               {t('notifications.item.mttrMeta', { mttr: n.metadata.mttr })}
                             </span>
@@ -493,13 +531,14 @@ export const NotificationsPage = () => {
                   </div>
 
                   {/* Right Actions: Deep-link and Read toggle */}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
-                    {(n.actionPath || n.link) && (
+                  <div className="notif-item-actions" style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+                    {destination && (
                       <button
                         type="button"
-                        onClick={() => {
+                        onClick={(e) => {
+                          e.stopPropagation();
                           if (!isRead) toggleNotificationRead(n.id, true);
-                          if (onNavigate) onNavigate(n.actionPath || n.link);
+                          if (onNavigate) onNavigate(destination);
                         }}
                         style={{
                           display: 'inline-flex',
@@ -523,7 +562,10 @@ export const NotificationsPage = () => {
                     <button
                       type="button"
                       data-testid={`btn-toggle-read-${n.id}`}
-                      onClick={() => toggleNotificationRead(n.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleNotificationRead(n.id);
+                      }}
                       title={
                         isRead
                           ? t('notifications.item.markUnreadTitle')
@@ -535,6 +577,8 @@ export const NotificationsPage = () => {
                           : t('notifications.item.markReadTitle')
                       }
                       style={{
+                        minWidth: '34px',
+                        minHeight: '34px',
                         padding: '6px',
                         background: 'none',
                         border: 'none',

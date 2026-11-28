@@ -31,6 +31,7 @@
     "manageAddClusters": "+ Manage & Add Kubernetes Clusters",
     "notificationsLabel": "Notifications",
     "systemNotifications": "System Notifications",
+    "emptyNotifications": "No new notifications yet",
     "markAllRead": "Mark all as read",
     "viewAllNotifications": "View all in Notification Center →",
     "refreshTitle": "Refresh data",

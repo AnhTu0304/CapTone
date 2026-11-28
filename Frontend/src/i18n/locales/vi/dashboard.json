@@ -31,6 +31,7 @@
     "manageAddClusters": "+ Quản Lý & Thêm Cụm Kubernetes",
     "notificationsLabel": "Thông báo",
     "systemNotifications": "Thông Báo Hệ Thống",
+    "emptyNotifications": "Chưa có thông báo mới nào",
     "markAllRead": "Đánh dấu đã đọc",
     "viewAllNotifications": "Xem tất cả trong Trung tâm thông báo →",
     "refreshTitle": "Làm mới dữ liệu",

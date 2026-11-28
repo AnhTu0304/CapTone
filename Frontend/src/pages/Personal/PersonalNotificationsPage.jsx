@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { personalPortalService } from '../../services/personalPortalService';
 import { getIntlLocale } from '../../i18n';
+import { resolveNotificationDestination } from '../../utils/notificationNav';
 
 const cleanTitle = (title) => {
   if (!title) return '';
@@ -186,7 +187,7 @@ export const PersonalNotificationsPage = ({ onNavigate }) => {
           </p>
         </div>
 
-        <div style={{ display: 'flex', gap: '10px' }}>
+        <div className="portal-notif-actions" style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
           {unreadCount > 0 && (
             <button
               type="button"
@@ -235,6 +236,7 @@ export const PersonalNotificationsPage = ({ onNavigate }) => {
 
       {/* Filter Bar */}
       <div
+        className="portal-notif-filters"
         style={{
           display: 'flex',
           alignItems: 'center',
@@ -280,6 +282,7 @@ export const PersonalNotificationsPage = ({ onNavigate }) => {
 
         {/* Type Filter */}
         <select
+          className="portal-notif-type-select"
           value={typeFilter}
           onChange={(e) => setTypeFilter(e.target.value)}
           style={{
@@ -307,9 +310,29 @@ export const PersonalNotificationsPage = ({ onNavigate }) => {
       <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
         {filtered.map((item) => {
           const typeConf = getTypeConfig(item.type, t);
+          const destination = resolveNotificationDestination(item, null);
+          const handleCardSelect = async () => {
+            if (!item.read) {
+              await handleMarkAsRead(item.id);
+            }
+            if (destination && onNavigate) {
+              onNavigate(destination);
+            }
+          };
+
           return (
               <div
                 key={item.id}
+                className="portal-notif-card"
+                role="button"
+                tabIndex={0}
+                onClick={handleCardSelect}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleCardSelect();
+                  }
+                }}
                 style={{
                   backgroundColor: item.read ? '#FFFFFF' : '#F0FDF4',
                   borderRadius: '10px',
@@ -320,6 +343,7 @@ export const PersonalNotificationsPage = ({ onNavigate }) => {
                   justifyContent: 'space-between',
                   flexWrap: 'wrap',
                   gap: '16px',
+                  cursor: 'pointer',
                   transition: 'all 0.15s ease',
                 }}
               >
@@ -342,7 +366,7 @@ export const PersonalNotificationsPage = ({ onNavigate }) => {
                   {typeConf.icon}
                 </div>
 
-                <div style={{ flex: 1 }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                     <span
                       style={{
@@ -444,7 +468,11 @@ export const PersonalNotificationsPage = ({ onNavigate }) => {
                   {item.actionPath && (
                     <button
                       type="button"
-                      onClick={() => onNavigate && onNavigate(item.actionPath)}
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        if (!item.read) await handleMarkAsRead(item.id);
+                        if (onNavigate) onNavigate(item.actionPath);
+                      }}
                       style={{
                         display: 'inline-flex',
                         alignItems: 'center',
@@ -469,7 +497,11 @@ export const PersonalNotificationsPage = ({ onNavigate }) => {
                 {item.type === 'INVITATION' && (
                   <button
                     type="button"
-                    onClick={() => onNavigate && onNavigate('/portal/companies')}
+                    onClick={async (e) => {
+                      e.stopPropagation();
+                      if (!item.read) await handleMarkAsRead(item.id);
+                      if (onNavigate) onNavigate('/portal/companies');
+                    }}
                     style={{
                       marginTop: '8px',
                       padding: '5px 12px',
@@ -493,19 +525,27 @@ export const PersonalNotificationsPage = ({ onNavigate }) => {
             </div>
 
             {/* Quick Actions on Notification: Only mark as read, trash can deleted per request */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div className="portal-notif-item-actions" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               {!item.read && (
                 <button
                   type="button"
-                  onClick={() => handleMarkAsRead(item.id)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleMarkAsRead(item.id);
+                  }}
                   title={t('notifications.item.markReadTitle')}
                   style={{
+                    minWidth: '34px',
+                    minHeight: '34px',
                     padding: '6px',
                     borderRadius: '6px',
                     border: '1px solid #CBD5E1',
                     backgroundColor: '#FFFFFF',
                     color: '#059669',
                     cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
                   }}
                 >
                   <CheckCheck size={14} />

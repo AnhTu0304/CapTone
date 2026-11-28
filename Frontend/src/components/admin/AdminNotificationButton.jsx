@@ -84,11 +84,13 @@ export const AdminNotificationButton = ({ onNavigate }) => {
 
     if (isOpen) {
       document.addEventListener('mousedown', handleClickOutside);
+      document.addEventListener('touchstart', handleClickOutside);
       document.addEventListener('keydown', handleKeyDown);
     }
 
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('touchstart', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, [isOpen]);
@@ -239,6 +241,7 @@ export const AdminNotificationButton = ({ onNavigate }) => {
       {/* Popover Dropdown */}
       {isOpen && (
         <div
+          className="admin-notif-popover"
           role="dialog"
           aria-label="Danh sách thông báo"
           style={{
@@ -246,6 +249,7 @@ export const AdminNotificationButton = ({ onNavigate }) => {
             top: 'calc(100% + 8px)',
             right: 0,
             width: '380px',
+            maxWidth: 'calc(100vw - 24px)',
             backgroundColor: '#FFFFFF',
             borderRadius: '14px',
             border: '1px solid var(--dash-border)',
