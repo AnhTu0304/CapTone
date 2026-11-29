@@ -978,6 +978,16 @@ export class TelemetryAggregatorService {
              WHERE organization_id = $2::uuid
                AND ($1::text IS NULL OR cluster_id = $1::text)
                AND collected_at > NOW() - INTERVAL '3 minutes'
+               AND (
+                 metadata->>'service_id' IS NULL
+                 OR NOT EXISTS (
+                   SELECT 1 FROM node_metrics nm_real
+                   WHERE nm_real.organization_id = $2::uuid
+                     AND ($1::text IS NULL OR nm_real.cluster_id = $1::text)
+                     AND nm_real.metadata->>'service_id' IS NULL
+                     AND nm_real.collected_at > NOW() - INTERVAL '3 minutes'
+                 )
+               )
              ORDER BY node_name, collected_at DESC, id DESC
            )
            SELECT 

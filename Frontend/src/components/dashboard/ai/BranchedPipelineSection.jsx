@@ -154,6 +154,12 @@ export const BranchedPipelineSection = ({
   const policyBranchMeta = useMemo(() => getPolicyBranchMeta(t), [t]);
 
   const isSimulating = Boolean(simulatedCauseCode);
+  const liveCpuVal = parseFloat(liveMetrics.cpu?.latest) || 0;
+  const liveRamVal = parseFloat(liveMetrics.ram?.latest) || 0;
+  const liveLatVal = parseFloat(liveMetrics.latency?.latest) || 0;
+  const liveReqVal = parseFloat(liveMetrics.request_rate?.latest) || 0;
+  const live5xxVal = parseFloat(liveMetrics.http_5xx_rate?.latest) || 0;
+  const liveRestartsNum = Number(liveMetrics.pod_restart_count?.latest || 0);
 
   // ==========================================
   // 1. XÁC ĐỊNH LUỒNG ĐANG CHẠY (MÔ PHỎNG HOẶC DỮ LIỆU THỰC LIVE)
@@ -344,11 +350,24 @@ export const BranchedPipelineSection = ({
     // Kiểm tra bằng chứng thực tế của từng Agent (không gắn nhãn "Có bằng chứng" nếu Agent báo 0 lỗi / không bất thường)
     const logSubLower = String(pipelineContext?.rcaAgentsSummary?.logSub || '').toLowerCase();
     const k8sSubLower = String(pipelineContext?.rcaAgentsSummary?.k8sEventSub || '').toLowerCase();
+    const historySubLower = String(pipelineContext?.rcaAgentsSummary?.historySub || '').toLowerCase();
+    const hasSimilarHistoryMatch =
+      /(?:ca tương tự|similar)/i.test(historySubLower) && !/^0\s/.test(historySubLower);
     const liveActiveAgentsList = (causeObj.agents || ['metrics', 'log', 'k8s_event', 'history']).filter((agId) => {
       if (agId === 'log' && /0 lỗi|không có lỗi|0 error|0 log error/.test(logSubLower) && !liveTriggeredRules.has('R4') && !liveTriggeredRisks.has('HTTP_5XX_SPIKE')) {
         return false;
       }
       if (agId === 'k8s_event' && /không bất thường|pod ổn định|normal|no anomaly|pod stable/.test(k8sSubLower) && !liveTriggeredRules.has('R5')) {
+        return false;
+      }
+      if (
+        agId === 'history' &&
+        causeObj.code === 'unknown' &&
+        liveWarnMetrics.size === 0 &&
+        liveTriggeredRules.size === 0 &&
+        liveTriggeredRisks.size === 0 &&
+        !hasSimilarHistoryMatch
+      ) {
         return false;
       }
       return true;
@@ -390,13 +409,45 @@ export const BranchedPipelineSection = ({
     isCircuitBreakerTripped,
     pipelineContext?.rcaAgentsSummary?.logSub,
     pipelineContext?.rcaAgentsSummary?.k8sEventSub,
+    pipelineContext?.rcaAgentsSummary?.historySub,
   ]);
 
   const latestLiveStep = actionTimeline.length > 0 ? actionTimeline[actionTimeline.length - 1] : null;
+  const isLiveSlaClean = Boolean(
+    !isSimulating &&
+      isAgentConnected &&
+      isPredictionHealthy &&
+      !isRiskDetected &&
+      (ruleEngineChecks || []).every((r) => !r.triggered) &&
+      !Object.values(riskProbabilities || {}).some((r) => Boolean(r?.isTriggered)) &&
+      liveCpuVal <= 80 &&
+      liveRamVal <= 85 &&
+      liveLatVal <= 600 &&
+      live5xxVal <= 5 &&
+      liveRestartsNum === 0
+  );
+  const isActionHaltedAudit = Boolean(
+    !isSimulating &&
+      (isAuditActive || isCircuitBreakerTripped || baseFlow.activeActionObj?.code === 'NO_ACTION')
+  );
+  // Chỉ bật Vòng lặp 2 (Chưa phục hồi) ở chế độ Live khi dịch vụ thực sự còn vượt ngưỡng SLA VÀ chưa ngắt mạch NO_ACTION
   const isUnrecoveredLoop = Boolean(
     baseFlow.isFlowActive &&
       (verifyOutcomeMode === 'unrecovered' ||
-        (verifyOutcomeMode === 'auto' && Boolean(latestLiveStep?.isFailedOrUnrecovered)))
+        (verifyOutcomeMode === 'auto' &&
+          !isLiveSlaClean &&
+          !isActionHaltedAudit &&
+          Boolean(latestLiveStep?.isFailedOrUnrecovered)))
+  );
+  const isCalmAuditCooldown = Boolean(
+    !isSimulating &&
+      baseFlow.isFlowActive &&
+      isLiveSlaClean &&
+      isActionHaltedAudit &&
+      baseFlow.activeCauseObj?.code === 'unknown' &&
+      !isHitlActive &&
+      !isAutoActionActive &&
+      !isVerifyingInProgress
   );
 
   const escalatedActionObj = isUnrecoveredLoop
@@ -410,6 +461,7 @@ export const BranchedPipelineSection = ({
   const flowState = {
     ...baseFlow,
     isUnrecoveredLoop,
+    isCalmAuditCooldown,
     escalatedActionObj,
     effectiveDisplayActionObj,
     effectivePolicyBranch,
@@ -523,12 +575,6 @@ export const BranchedPipelineSection = ({
   // ==========================================
   // 3. HELPER TÍN HIỆU METRIC / RULE / RISK
   // ==========================================
-  const liveCpuVal = parseFloat(liveMetrics.cpu?.latest) || 0;
-  const liveRamVal = parseFloat(liveMetrics.ram?.latest) || 0;
-  const liveLatVal = parseFloat(liveMetrics.latency?.latest) || 0;
-  const liveReqVal = parseFloat(liveMetrics.request_rate?.latest) || 0;
-  const live5xxVal = parseFloat(liveMetrics.http_5xx_rate?.latest) || 0;
-
   const effectiveMetricState = (cfg) => {
     const live = liveMetrics[cfg.key] || { latest: '0.00', avg: '0.00', isWarning: false };
     const isSimTriggered = isSimulating && flowState.activeMetrics.has(cfg.key);
@@ -647,7 +693,7 @@ export const BranchedPipelineSection = ({
             ],
             12
           ),
-          active: warningMetricItemsCount > 0 || flowState.isFlowActive,
+          active: warningMetricItemsCount > 0 || (flowState.isFlowActive && !isCalmAuditCooldown),
           animating: isAgentConnected || isSimulating,
           color: warningMetricItemsCount > 0 ? '#F59E0B' : '#10B981',
         },
@@ -924,6 +970,7 @@ export const BranchedPipelineSection = ({
           id: `d2-sig-${node.id}-ag-${ag.id}`,
           pathD: `M ${sx} ${sy} C ${mx} ${sy}, ${mx} ${agY}, ${AG_X} ${agY}`,
           active: Boolean(node.effectiveTriggered && isAgActive),
+          suppressAnimation: isCalmAuditCooldown,
           color: node.effectiveTriggered && isAgActive ? ag.color : '#CBD5E1',
         });
       });
@@ -939,6 +986,7 @@ export const BranchedPipelineSection = ({
         id: `d2-sig-compact-ag-${ag.id}`,
         pathD: `M ${sx} ${sy} C ${mx} ${sy}, ${mx} ${agY}, ${AG_X} ${agY}`,
         active: Boolean(isAgActive && (triggeredRiskItemsCount > 0 || flowState.isFlowActive)),
+        suppressAnimation: isCalmAuditCooldown,
         color: ag.color,
       });
     });
@@ -967,6 +1015,7 @@ export const BranchedPipelineSection = ({
           id: `d2-ag-${ag.id}-to-${cause.code}`,
           pathD: `M ${sx} ${sy} C ${mx} ${sy}, ${mx} ${ey}, ${RC_X} ${ey}`,
           active: isActiveEdge,
+          suppressAnimation: isCalmAuditCooldown,
           color: isActiveEdge ? ag.color : '#CBD5E1',
           idleOpacity: flowState.isFlowActive ? 0.22 : 0.36,
         });
@@ -983,6 +1032,7 @@ export const BranchedPipelineSection = ({
         id: `d2-ag-${ag.id}-compact`,
         pathD: `M ${sx} ${sy} C ${mx} ${sy}, ${mx} ${ey}, ${RC_X} ${ey}`,
         active: isAgActive,
+        suppressAnimation: isCalmAuditCooldown,
         color: ag.color,
       });
     });
@@ -999,6 +1049,7 @@ export const BranchedPipelineSection = ({
           id: `d2-cause-${cause.code}-policy`,
           pathD: `M ${sx} ${sy} C ${mx} ${sy}, ${mx} ${D2_MID_Y}, ${PL_X} ${D2_MID_Y}`,
           active: isTarget,
+          suppressAnimation: isCalmAuditCooldown,
           color: isTarget ? cause.color : '#CBD5E1',
         };
       })
@@ -1007,6 +1058,7 @@ export const BranchedPipelineSection = ({
           id: 'd2-cause-compact-policy',
           pathD: `M ${RC_X + RC_W} ${D2_MID_Y} L ${PL_X} ${D2_MID_Y}`,
           active: flowState.isFlowActive,
+          suppressAnimation: isCalmAuditCooldown,
           color: flowState.activeCauseObj?.color || '#7C3AED',
         },
       ];
@@ -1027,6 +1079,7 @@ export const BranchedPipelineSection = ({
           id: `d2-policy-act-${act.code}`,
           pathD: `M ${sx} ${D2_MID_Y} C ${mx} ${D2_MID_Y}, ${mx} ${ey}, ${AC_X} ${ey}`,
           active: isCurrentTarget,
+          suppressAnimation: isCalmAuditCooldown,
           secondary: isInitialAttempted,
           color: isCurrentTarget ? (flowState.isUnrecoveredLoop ? '#EA580C' : act.color) : isInitialAttempted ? '#94A3B8' : '#CBD5E1',
         };
@@ -1036,6 +1089,7 @@ export const BranchedPipelineSection = ({
           id: 'd2-policy-act-compact',
           pathD: `M ${PL_X + PL_W} ${D2_MID_Y} L ${AC_X} ${D2_MID_Y}`,
           active: flowState.isFlowActive,
+          suppressAnimation: isCalmAuditCooldown,
           color: flowState.isUnrecoveredLoop ? '#EA580C' : flowState.effectiveDisplayActionObj?.color || '#D97706',
         },
       ];
@@ -1068,6 +1122,7 @@ export const BranchedPipelineSection = ({
           id: `d2-act-${act.code}-to-${resolvedBranch}`,
           pathD: `M ${sx} ${sy} C ${mx} ${sy}, ${mx} ${ey}, ${GT_X} ${ey}`,
           active: isCurrentAction,
+          suppressAnimation: isCalmAuditCooldown,
           color: targetGate.color,
           idleOpacity: flowState.isFlowActive ? 0.3 : 0.62,
         };
@@ -1082,6 +1137,7 @@ export const BranchedPipelineSection = ({
           id: `d2-act-gate-${gate.code}`,
           pathD: `M ${sx} ${sy} C ${mx} ${sy}, ${mx} ${ey}, ${GT_X} ${ey}`,
           active: isActiveGate,
+          suppressAnimation: isCalmAuditCooldown,
           color: gate.color,
         };
       });
@@ -1134,7 +1190,6 @@ export const BranchedPipelineSection = ({
   const d2FeedbackEscalatePath = `M ${verifyBottomEscalateX} ${verifyBottomY} L ${verifyBottomEscalateX} ${FEEDBACK_ESCALATE_Y - 16} Q ${verifyBottomEscalateX} ${FEEDBACK_ESCALATE_Y} ${verifyBottomEscalateX - 16} ${FEEDBACK_ESCALATE_Y} L ${rcaBottomX + 16} ${FEEDBACK_ESCALATE_Y} Q ${rcaBottomX} ${FEEDBACK_ESCALATE_Y} ${rcaBottomX} ${FEEDBACK_ESCALATE_Y - 16} L ${rcaBottomX} ${rcaBottomY + 8}`;
 
   const causeTriggers = flowState.activeMetrics;
-  const liveRestartsNum = Number(liveMetrics.pod_restart_count?.latest || 0);
   const verificationChecks = isSimulating
     ? [
         {
@@ -1190,35 +1245,37 @@ export const BranchedPipelineSection = ({
       ];
 
   const renderAnimatedEdge = (edge, widthActive = 2.6, widthIdle = 1.4, dur = '1.75s') => {
+    const suppressAnim = Boolean(edge.suppressAnimation);
+    const isVisualActive = Boolean(edge.active && !suppressAnim);
     let resolvedMarker = undefined;
-    if (edge.hasArrow && edge.active) resolvedMarker = 'url(#d2-arrow-rule)';
-    else if (edge.id === 'd2-sv-to-log-agent') resolvedMarker = edge.active ? 'url(#d2-arrow-log)' : 'url(#d2-arrow-idle)';
-    else if (edge.id === 'd2-sv-to-k8s-agent') resolvedMarker = edge.active ? 'url(#d2-arrow-k8s)' : 'url(#d2-arrow-idle)';
+    if (edge.hasArrow && isVisualActive) resolvedMarker = 'url(#d2-arrow-rule)';
+    else if (edge.id === 'd2-sv-to-log-agent') resolvedMarker = isVisualActive ? 'url(#d2-arrow-log)' : 'url(#d2-arrow-idle)';
+    else if (edge.id === 'd2-sv-to-k8s-agent') resolvedMarker = isVisualActive ? 'url(#d2-arrow-k8s)' : 'url(#d2-arrow-idle)';
     return (
       <g key={edge.id} data-testid={edge.id} data-active={edge.active ? 'true' : 'false'}>
         <path
           d={edge.pathD}
           fill="none"
-          stroke={edge.active ? edge.color : edge.secondary ? '#94A3B8' : '#CBD5E1'}
-          strokeWidth={edge.active ? widthActive : edge.secondary ? 1.8 : widthIdle}
+          stroke={isVisualActive ? edge.color : edge.secondary ? '#94A3B8' : '#CBD5E1'}
+          strokeWidth={isVisualActive ? widthActive : edge.secondary ? 1.8 : widthIdle}
           strokeLinecap="round"
-          strokeDasharray={edge.active ? 'none' : edge.secondary ? '5 3' : '4 3'}
+          strokeDasharray={isVisualActive ? 'none' : edge.secondary ? '5 3' : '4 3'}
           opacity={
-            edge.active
+            isVisualActive
               ? 1
               : edge.idleOpacity !== undefined
                 ? edge.idleOpacity
                 : edge.secondary
                   ? 0.85
-                  : flowState.isFlowActive
+                  : flowState.isFlowActive && !isCalmAuditCooldown
                     ? 0.65
                     : 0.82
           }
           markerEnd={resolvedMarker}
         />
-        {(edge.active || edge.animating) && (
-          <circle r={edge.active ? '4' : '3.2'} fill={edge.color}>
-            <animateMotion path={edge.pathD} dur={edge.active ? dur : '2.7s'} repeatCount="indefinite" />
+        {(edge.active || edge.animating) && !suppressAnim && (
+          <circle r={isVisualActive ? '4' : '3.2'} fill={edge.color}>
+            <animateMotion path={edge.pathD} dur={isVisualActive ? dur : '2.7s'} repeatCount="indefinite" />
           </circle>
         )}
       </g>
@@ -1419,8 +1476,8 @@ export const BranchedPipelineSection = ({
         {renderEdgeLayer(edgesGatesToVerify, 2.8, 1.45, '1.6s')}
 
         {/* Nhánh Vòng lặp 1 (Xanh): Đã phục hồi -> Cột 00 Service */}
-        <path d={d2FeedbackResolvePath} fill="none" stroke={flowState.isFlowActive && !isUnrecoveredLoop ? '#0284C7' : '#38BDF8'} strokeWidth={flowState.isFlowActive && !isUnrecoveredLoop ? 2.6 : 1.7} strokeDasharray={flowState.isFlowActive && !isUnrecoveredLoop ? 'none' : '6 4'} strokeLinecap="round" markerEnd="url(#d2-arrow-feedback)" opacity={isUnrecoveredLoop ? 0.42 : 0.9} />
-        {flowState.isFlowActive && !isUnrecoveredLoop && (
+        <path d={d2FeedbackResolvePath} fill="none" stroke={flowState.isFlowActive && !isUnrecoveredLoop && !isCalmAuditCooldown ? '#0284C7' : '#38BDF8'} strokeWidth={flowState.isFlowActive && !isUnrecoveredLoop && !isCalmAuditCooldown ? 2.6 : 1.7} strokeDasharray={flowState.isFlowActive && !isUnrecoveredLoop && !isCalmAuditCooldown ? 'none' : '6 4'} strokeLinecap="round" markerEnd="url(#d2-arrow-feedback)" opacity={isUnrecoveredLoop ? 0.42 : 0.9} />
+        {flowState.isFlowActive && !isUnrecoveredLoop && !isCalmAuditCooldown && (
           <circle r="4.2" fill="#0284C7">
             <animateMotion path={d2FeedbackResolvePath} dur="4.4s" repeatCount="indefinite" />
           </circle>
@@ -1851,12 +1908,12 @@ export const BranchedPipelineSection = ({
         else if (ag.id === 'history' && isAgentConnected && !isSimulating) subInfo = pipelineContext?.rcaAgentsSummary?.historySub || t('pipeline.branched.agent.historyFallback', { count: pipelineContext?.totalServiceIncidentsCount ?? 0 });
 
         return (
-          <div key={ag.id} data-testid={`d2-agent-${ag.id}`} style={{ position: 'absolute', left: `${AG_X}px`, top: `${y}px`, width: `${AG_W}px`, height: `${AG_H}px`, backgroundColor: '#FFFFFF', borderRadius: '12px', border: `1.5px solid ${isAgActive ? ag.color : '#CBD5E1'}`, boxShadow: isAgActive ? `0 8px 20px ${ag.color}2E` : '0 3px 10px rgba(15, 23, 42, 0.05)', padding: '11px 13px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', opacity: flowState.isFlowActive && !isAgActive ? (isAgCleanScanned ? 0.8 : 0.56) : 1, zIndex: 12, transition: 'all 0.2s ease' }}>
-            <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isAgActive ? ag.color : '#94A3B8', border: '2px solid #FFFFFF' }} />
+          <div key={ag.id} data-testid={`d2-agent-${ag.id}`} style={{ position: 'absolute', left: `${AG_X}px`, top: `${y}px`, width: `${AG_W}px`, height: `${AG_H}px`, backgroundColor: '#FFFFFF', borderRadius: '12px', border: `1.5px solid ${isAgActive && !isCalmAuditCooldown ? ag.color : '#CBD5E1'}`, boxShadow: isAgActive && !isCalmAuditCooldown ? `0 8px 20px ${ag.color}2E` : '0 3px 10px rgba(15, 23, 42, 0.05)', padding: '11px 13px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', opacity: flowState.isFlowActive && !isAgActive ? (isAgCleanScanned ? 0.8 : 0.56) : 1, zIndex: 12, transition: 'all 0.2s ease' }}>
+            <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isAgActive && !isCalmAuditCooldown ? ag.color : '#94A3B8', border: '2px solid #FFFFFF' }} />
             {(ag.id === 'log' || ag.id === 'k8s_event') && (
-              <div style={{ position: 'absolute', left: '-5px', top: '84px', transform: 'translateY(-50%)', width: '10px', height: '10px', borderRadius: '50%', backgroundColor: isAgActive ? ag.color : '#FFFFFF', border: `2px solid ${ag.color}` }} />
+              <div style={{ position: 'absolute', left: '-5px', top: '84px', transform: 'translateY(-50%)', width: '10px', height: '10px', borderRadius: '50%', backgroundColor: isAgActive && !isCalmAuditCooldown ? ag.color : '#FFFFFF', border: `2px solid ${ag.color}` }} />
             )}
-            <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isAgActive ? ag.color : '#94A3B8', border: '2px solid #FFFFFF' }} />
+            <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isAgActive && !isCalmAuditCooldown ? ag.color : '#94A3B8', border: '2px solid #FFFFFF' }} />
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
@@ -1906,9 +1963,9 @@ export const BranchedPipelineSection = ({
           );
         })
       ) : (
-        <div data-testid="d2-causes-compact" onMouseDown={(e) => e.stopPropagation()} onClick={onToggleCauses} style={{ position: 'absolute', left: `${RC_X}px`, top: `${RC_COMPACT_Y}px`, width: `${RC_W}px`, height: `${RC_COMPACT_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${flowState.isFlowActive ? (flowState.activeCauseObj?.color || '#7C3AED') : '#CBD5E1'}`, borderTop: `4px solid ${flowState.activeCauseObj?.color || '#7C3AED'}`, boxShadow: flowState.isFlowActive ? '0 10px 26px rgba(124, 58, 237, 0.16)' : '0 4px 14px rgba(15, 23, 42, 0.06)', padding: '15px 17px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', cursor: 'pointer', zIndex: 13 }}>
-          <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: flowState.activeCauseObj?.color || '#7C3AED', border: '2px solid #FFFFFF' }} />
-          <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: flowState.activeCauseObj?.color || '#7C3AED', border: '2px solid #FFFFFF' }} />
+        <div data-testid="d2-causes-compact" onMouseDown={(e) => e.stopPropagation()} onClick={onToggleCauses} style={{ position: 'absolute', left: `${RC_X}px`, top: `${RC_COMPACT_Y}px`, width: `${RC_W}px`, height: `${RC_COMPACT_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${flowState.isFlowActive && !isCalmAuditCooldown ? (flowState.activeCauseObj?.color || '#7C3AED') : '#CBD5E1'}`, borderTop: `4px solid ${isCalmAuditCooldown ? '#94A3B8' : (flowState.activeCauseObj?.color || '#7C3AED')}`, boxShadow: flowState.isFlowActive && !isCalmAuditCooldown ? '0 10px 26px rgba(124, 58, 237, 0.16)' : '0 4px 14px rgba(15, 23, 42, 0.06)', padding: '15px 17px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', cursor: 'pointer', zIndex: 13 }}>
+          <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isCalmAuditCooldown ? '#94A3B8' : (flowState.activeCauseObj?.color || '#7C3AED'), border: '2px solid #FFFFFF' }} />
+          <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isCalmAuditCooldown ? '#94A3B8' : (flowState.activeCauseObj?.color || '#7C3AED'), border: '2px solid #FFFFFF' }} />
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
               <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#7C3AED', display: 'inline-flex', alignItems: 'center', gap: '5px' }}><Sparkles size={13} /> ROOTCAUSE AGENT</span>
@@ -1935,16 +1992,16 @@ export const BranchedPipelineSection = ({
       {/* ============================================================ */}
       {/* CỘT 05: RECOMMENDATION & POLICY ENGINE                       */}
       {/* ============================================================ */}
-      <div style={{ position: 'absolute', left: `${PL_X}px`, top: `${PL_Y}px`, width: `${PL_W}px`, height: `${PL_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${isUnrecoveredLoop ? '#DC2626' : flowState.isFlowActive ? '#F59E0B' : '#CBD5E1'}`, boxShadow: isUnrecoveredLoop ? '0 10px 24px rgba(220, 38, 38, 0.2)' : flowState.isFlowActive ? '0 10px 24px rgba(245, 158, 11, 0.18)' : '0 4px 14px rgba(15, 23, 42, 0.06)', display: 'flex', flexDirection: 'column', zIndex: 13 }}>
-        <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: flowState.isFlowActive ? '#7C3AED' : '#94A3B8', border: '2px solid #FFFFFF' }} />
-        <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isUnrecoveredLoop ? '#DC2626' : flowState.isFlowActive ? '#D97706' : '#94A3B8', border: '2px solid #FFFFFF' }} />
+      <div style={{ position: 'absolute', left: `${PL_X}px`, top: `${PL_Y}px`, width: `${PL_W}px`, height: `${PL_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${isUnrecoveredLoop ? '#DC2626' : flowState.isFlowActive && !isCalmAuditCooldown ? '#F59E0B' : '#CBD5E1'}`, boxShadow: isUnrecoveredLoop ? '0 10px 24px rgba(220, 38, 38, 0.2)' : flowState.isFlowActive && !isCalmAuditCooldown ? '0 10px 24px rgba(245, 158, 11, 0.18)' : '0 4px 14px rgba(15, 23, 42, 0.06)', display: 'flex', flexDirection: 'column', zIndex: 13 }}>
+        <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: flowState.isFlowActive && !isCalmAuditCooldown ? '#7C3AED' : '#94A3B8', border: '2px solid #FFFFFF' }} />
+        <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isUnrecoveredLoop ? '#DC2626' : flowState.isFlowActive && !isCalmAuditCooldown ? '#D97706' : '#94A3B8', border: '2px solid #FFFFFF' }} />
 
-        <div style={{ padding: '11px 13px', backgroundColor: isUnrecoveredLoop ? '#FEF2F2' : '#FFFBEB', borderBottom: `1px solid ${isUnrecoveredLoop ? '#FECACA' : '#FDE68A'}`, borderTopLeftRadius: '12px', borderTopRightRadius: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div style={{ padding: '11px 13px', backgroundColor: isUnrecoveredLoop ? '#FEF2F2' : isCalmAuditCooldown ? '#F8FAFC' : '#FFFBEB', borderBottom: `1px solid ${isUnrecoveredLoop ? '#FECACA' : isCalmAuditCooldown ? '#E2E8F0' : '#FDE68A'}`, borderTopLeftRadius: '12px', borderTopRightRadius: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
-            <ShieldCheck size={15} color={isUnrecoveredLoop ? '#DC2626' : '#D97706'} />
-            <span style={{ fontSize: '0.78rem', fontWeight: 800, color: isUnrecoveredLoop ? '#991B1B' : '#92400E' }}>Recommendation & Policy</span>
+            <ShieldCheck size={15} color={isUnrecoveredLoop ? '#DC2626' : isCalmAuditCooldown ? '#64748B' : '#D97706'} />
+            <span style={{ fontSize: '0.78rem', fontWeight: 800, color: isUnrecoveredLoop ? '#991B1B' : isCalmAuditCooldown ? '#334155' : '#92400E' }}>Recommendation & Policy</span>
           </div>
-          <span style={{ fontSize: '0.62rem', fontWeight: 800, padding: '2px 7px', borderRadius: '999px', backgroundColor: isUnrecoveredLoop ? '#FEE2E2' : '#FEF3C7', color: isUnrecoveredLoop ? '#DC2626' : '#B45309' }}>
+          <span style={{ fontSize: '0.62rem', fontWeight: 800, padding: '2px 7px', borderRadius: '999px', backgroundColor: isUnrecoveredLoop ? '#FEE2E2' : isCalmAuditCooldown ? '#F1F5F9' : '#FEF3C7', color: isUnrecoveredLoop ? '#DC2626' : isCalmAuditCooldown ? '#475569' : '#B45309' }}>
             {flowState.effectivePolicyBranch || t('pipeline.branched.policy.waiting')}
           </span>
         </div>
@@ -2015,9 +2072,9 @@ export const BranchedPipelineSection = ({
           );
         })
       ) : (
-        <div data-testid="d2-actions-compact" onMouseDown={(e) => e.stopPropagation()} onClick={onToggleActions} style={{ position: 'absolute', left: `${AC_X}px`, top: `${AC_COMPACT_Y}px`, width: `${AC_W}px`, height: `${AC_COMPACT_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${flowState.isFlowActive ? (isUnrecoveredLoop ? '#EA580C' : flowState.effectiveDisplayActionObj?.color || '#0F766E') : '#CBD5E1'}`, borderTop: `4px solid ${isUnrecoveredLoop ? '#EA580C' : flowState.effectiveDisplayActionObj?.color || '#0F766E'}`, boxShadow: flowState.isFlowActive ? '0 10px 26px rgba(15, 118, 110, 0.16)' : '0 4px 14px rgba(15, 23, 42, 0.06)', padding: '15px 17px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', cursor: 'pointer', zIndex: 13 }}>
-          <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: flowState.effectiveDisplayActionObj?.color || '#0F766E', border: '2px solid #FFFFFF' }} />
-          <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: flowState.effectiveDisplayActionObj?.color || '#0F766E', border: '2px solid #FFFFFF' }} />
+        <div data-testid="d2-actions-compact" onMouseDown={(e) => e.stopPropagation()} onClick={onToggleActions} style={{ position: 'absolute', left: `${AC_X}px`, top: `${AC_COMPACT_Y}px`, width: `${AC_W}px`, height: `${AC_COMPACT_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${flowState.isFlowActive && !isCalmAuditCooldown ? (isUnrecoveredLoop ? '#EA580C' : flowState.effectiveDisplayActionObj?.color || '#0F766E') : '#CBD5E1'}`, borderTop: `4px solid ${isCalmAuditCooldown ? '#94A3B8' : isUnrecoveredLoop ? '#EA580C' : flowState.effectiveDisplayActionObj?.color || '#0F766E'}`, boxShadow: flowState.isFlowActive && !isCalmAuditCooldown ? '0 10px 26px rgba(15, 118, 110, 0.16)' : '0 4px 14px rgba(15, 23, 42, 0.06)', padding: '15px 17px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', cursor: 'pointer', zIndex: 13 }}>
+          <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isCalmAuditCooldown ? '#94A3B8' : (flowState.effectiveDisplayActionObj?.color || '#0F766E'), border: '2px solid #FFFFFF' }} />
+          <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isCalmAuditCooldown ? '#94A3B8' : (flowState.effectiveDisplayActionObj?.color || '#0F766E'), border: '2px solid #FFFFFF' }} />
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
               <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#0F766E', display: 'inline-flex', alignItems: 'center', gap: '5px' }}><Zap size={13} /> ACTION EXECUTOR</span>
@@ -2026,9 +2083,9 @@ export const BranchedPipelineSection = ({
             <div style={{ fontSize: '0.94rem', fontWeight: 800, color: '#0F172A' }}>{t('pipeline.branched.actionCard.compactTitle')}</div>
             <div style={{ fontSize: '0.73rem', color: '#64748B', marginTop: '4px', lineHeight: 1.4 }}>{t('pipeline.branched.actionCard.compactDesc')}</div>
           </div>
-          <div style={{ padding: '10px 12px', borderRadius: '10px', backgroundColor: isUnrecoveredLoop ? '#FFF7ED' : flowState.effectiveDisplayActionObj ? '#F0FDFA' : '#F8FAFC', border: `1px solid ${isUnrecoveredLoop ? '#FED7AA' : flowState.effectiveDisplayActionObj ? '#99F6E4' : '#E2E8F0'}` }}>
+          <div style={{ padding: '10px 12px', borderRadius: '10px', backgroundColor: isUnrecoveredLoop ? '#FFF7ED' : flowState.effectiveDisplayActionObj && !isCalmAuditCooldown ? '#F0FDFA' : '#F8FAFC', border: `1px solid ${isUnrecoveredLoop ? '#FED7AA' : flowState.effectiveDisplayActionObj && !isCalmAuditCooldown ? '#99F6E4' : '#E2E8F0'}` }}>
             <div style={{ fontSize: '0.64rem', fontWeight: 700, color: '#64748B', textTransform: 'uppercase' }}>{isUnrecoveredLoop ? t('pipeline.branched.actionCard.compactHeaderEsc') : t('pipeline.branched.actionCard.compactHeaderActive')}</div>
-            <div style={{ fontSize: '0.84rem', fontWeight: 800, color: isUnrecoveredLoop ? '#EA580C' : flowState.effectiveDisplayActionObj?.color || '#0F172A', marginTop: '3px' }}>
+            <div style={{ fontSize: '0.84rem', fontWeight: 800, color: isUnrecoveredLoop ? '#EA580C' : isCalmAuditCooldown ? '#475569' : flowState.effectiveDisplayActionObj?.color || '#0F172A', marginTop: '3px' }}>
               {flowState.effectiveDisplayActionObj ? flowState.effectiveDisplayActionObj.labelVi : t('pipeline.branched.actionCard.compactIdle')}
             </div>
           </div>
@@ -2045,22 +2102,23 @@ export const BranchedPipelineSection = ({
       {policyGateCards.map((gate) => {
         const GateIcon = gate.icon;
         const isActiveGate = flowState.isFlowActive && flowState.effectivePolicyBranch === gate.code;
+        const isVisualActiveGate = isActiveGate && !isCalmAuditCooldown;
         return (
-          <div key={gate.code} data-testid={`d2-gate-${gate.code}`} style={{ position: 'absolute', left: `${GT_X}px`, top: `${gate.y}px`, width: `${GT_W}px`, height: `${GT_H}px`, backgroundColor: '#FFFFFF', borderRadius: '12px', border: `1.5px solid ${isActiveGate ? gate.color : '#CBD5E1'}`, boxShadow: isActiveGate ? `0 8px 20px ${gate.color}2B` : '0 3px 10px rgba(15, 23, 42, 0.05)', padding: '11px 13px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', opacity: flowState.isFlowActive && !isActiveGate ? 0.54 : 1, zIndex: 12 }}>
-            <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isActiveGate ? gate.color : '#94A3B8', border: '2px solid #FFFFFF' }} />
+          <div key={gate.code} data-testid={`d2-gate-${gate.code}`} style={{ position: 'absolute', left: `${GT_X}px`, top: `${gate.y}px`, width: `${GT_W}px`, height: `${GT_H}px`, backgroundColor: '#FFFFFF', borderRadius: '12px', border: `1.5px solid ${isVisualActiveGate ? gate.color : '#CBD5E1'}`, boxShadow: isVisualActiveGate ? `0 8px 20px ${gate.color}2B` : '0 3px 10px rgba(15, 23, 42, 0.05)', padding: '11px 13px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', opacity: flowState.isFlowActive && !isActiveGate ? 0.54 : 1, zIndex: 12 }}>
+            <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isVisualActiveGate ? gate.color : '#94A3B8', border: '2px solid #FFFFFF' }} />
             {gate.code !== 'AUDIT' && (
               <div
                 data-testid={`d2-gate-out-port-${gate.code}`}
-                style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isActiveGate ? gate.color : '#94A3B8', border: '2px solid #FFFFFF' }}
+                style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isVisualActiveGate ? gate.color : '#94A3B8', border: '2px solid #FFFFFF' }}
               />
             )}
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontSize: '0.76rem', fontWeight: 800, color: '#0F172A', display: 'inline-flex', alignItems: 'center', gap: '6px' }}><GateIcon size={15} color={gate.color} />{gate.labelVi}</span>
+              <span style={{ fontSize: '0.76rem', fontWeight: 800, color: '#0F172A', display: 'inline-flex', alignItems: 'center', gap: '6px' }}><GateIcon size={15} color={isCalmAuditCooldown ? '#64748B' : gate.color} />{gate.labelVi}</span>
             </div>
             <div style={{ fontSize: '0.68rem', color: '#475569', lineHeight: 1.35 }}>
               {isActiveGate ? t('pipeline.branched.gate.dispatching', { action: flowState.effectiveDisplayActionObj?.labelVi || gate.shortVi }) : gate.code === 'AUTO' ? t('pipeline.branched.gate.autoIdle') : gate.code === 'HITL' ? t('pipeline.branched.gate.hitlIdle') : t('pipeline.branched.gate.auditIdle')}
             </div>
-            <div style={{ fontSize: '0.63rem', fontWeight: 800, color: isActiveGate ? gate.color : '#64748B' }}>
+            <div style={{ fontSize: '0.63rem', fontWeight: 800, color: isActiveGate ? (isCalmAuditCooldown ? '#64748B' : gate.color) : '#64748B' }}>
               {isActiveGate ? t('pipeline.branched.gate.activeFlow') : t('pipeline.branched.gate.standby')}
             </div>
           </div>
@@ -2077,30 +2135,39 @@ export const BranchedPipelineSection = ({
           (isAuditActive ||
             isCircuitBreakerTripped ||
             (flowState.isFlowActive && flowState.effectiveDisplayActionObj?.code === 'NO_ACTION'));
+        const isAuditHaltedCalm = isAuditHaltedLive && isCalmAuditCooldown;
         const verifyAccentColor = isUnrecoveredLoop
           ? '#DC2626'
-          : isAuditHaltedLive
-            ? '#E11D48'
-            : flowState.isFlowActive
-              ? '#0284C7'
-              : '#94A3B8';
+          : isAuditHaltedCalm
+            ? '#64748B'
+            : isAuditHaltedLive
+              ? '#E11D48'
+              : flowState.isFlowActive
+                ? '#0284C7'
+                : '#94A3B8';
         const verifyBorderColor = isUnrecoveredLoop
           ? '#DC2626'
-          : isAuditHaltedLive
-            ? '#E11D48'
-            : flowState.isFlowActive
-              ? '#0284C7'
-              : '#CBD5E1';
+          : isAuditHaltedCalm
+            ? '#CBD5E1'
+            : isAuditHaltedLive
+              ? '#E11D48'
+              : flowState.isFlowActive
+                ? '#0284C7'
+                : '#CBD5E1';
         const verifyHeaderBg = isUnrecoveredLoop
           ? '#FEF2F2'
-          : isAuditHaltedLive
-            ? '#FFF1F2'
-            : '#F0F9FF';
+          : isAuditHaltedCalm
+            ? '#F8FAFC'
+            : isAuditHaltedLive
+              ? '#FFF1F2'
+              : '#F0F9FF';
         const verifyHeaderBorder = isUnrecoveredLoop
           ? '#FECACA'
-          : isAuditHaltedLive
-            ? '#FECDD3'
-            : '#BAE6FD';
+          : isAuditHaltedCalm
+            ? '#E2E8F0'
+            : isAuditHaltedLive
+              ? '#FECDD3'
+              : '#BAE6FD';
         const verifyHeaderBadgeText = isUnrecoveredLoop
           ? t('pipeline.branched.verify.unrecoveredBadge')
           : isAuditHaltedLive
@@ -2123,16 +2190,16 @@ export const BranchedPipelineSection = ({
                 : t('pipeline.branched.verify.footerSlaOk');
 
         return (
-          <div data-testid="d2-verify-card" style={{ position: 'absolute', left: `${VF_X}px`, top: `${VF_Y}px`, width: `${VF_W}px`, height: `${VF_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${verifyBorderColor}`, boxShadow: isUnrecoveredLoop ? '0 10px 24px rgba(220, 38, 38, 0.22)' : isAuditHaltedLive ? '0 10px 24px rgba(225, 29, 72, 0.16)' : flowState.isFlowActive ? '0 10px 24px rgba(2, 132, 199, 0.18)' : '0 4px 14px rgba(15, 23, 42, 0.06)', display: 'flex', flexDirection: 'column', zIndex: 13 }}>
+          <div data-testid="d2-verify-card" style={{ position: 'absolute', left: `${VF_X}px`, top: `${VF_Y}px`, width: `${VF_W}px`, height: `${VF_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${verifyBorderColor}`, boxShadow: isUnrecoveredLoop ? '0 10px 24px rgba(220, 38, 38, 0.22)' : isAuditHaltedLive && !isAuditHaltedCalm ? '0 10px 24px rgba(225, 29, 72, 0.16)' : flowState.isFlowActive && !isAuditHaltedCalm ? '0 10px 24px rgba(2, 132, 199, 0.18)' : '0 4px 14px rgba(15, 23, 42, 0.06)', display: 'flex', flexDirection: 'column', zIndex: 13 }}>
             <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: verifyAccentColor, border: '2px solid #FFFFFF' }} />
             <div style={{ position: 'absolute', bottom: '-6px', left: '34%', transform: 'translateX(-50%)', width: '11px', height: '11px', borderRadius: '50%', backgroundColor: '#0284C7', border: '2px solid #FFFFFF' }} />
             <div style={{ position: 'absolute', bottom: '-6px', left: '68%', transform: 'translateX(-50%)', width: '11px', height: '11px', borderRadius: '50%', backgroundColor: '#DC2626', border: '2px solid #FFFFFF' }} />
 
             <div style={{ padding: '10px 13px', backgroundColor: verifyHeaderBg, borderBottom: `1px solid ${verifyHeaderBorder}`, borderTopLeftRadius: '12px', borderTopRightRadius: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
-              <span style={{ fontSize: '0.78rem', fontWeight: 800, color: isUnrecoveredLoop ? '#DC2626' : isAuditHaltedLive ? '#BE123C' : '#0369A1', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+              <span style={{ fontSize: '0.78rem', fontWeight: 800, color: isUnrecoveredLoop ? '#DC2626' : isAuditHaltedCalm ? '#334155' : isAuditHaltedLive ? '#BE123C' : '#0369A1', display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                 <RefreshCw size={14} className={isVerifyingInProgress && !isSimulating ? 'animate-spin' : ''} /> {t('pipeline.branched.verify.title')}
               </span>
-              <span data-testid="d2-verify-status-badge" style={{ fontSize: '0.58rem', fontWeight: 800, padding: '2px 7px', borderRadius: '999px', backgroundColor: isUnrecoveredLoop ? '#FEE2E2' : isAuditHaltedLive ? '#FFE4E6' : '#E0F2FE', color: isUnrecoveredLoop ? '#DC2626' : isAuditHaltedLive ? '#BE123C' : '#0369A1', whiteSpace: 'nowrap' }}>
+              <span data-testid="d2-verify-status-badge" style={{ fontSize: '0.58rem', fontWeight: 800, padding: '2px 7px', borderRadius: '999px', backgroundColor: isUnrecoveredLoop ? '#FEE2E2' : isAuditHaltedCalm ? '#FEF3C7' : isAuditHaltedLive ? '#FFE4E6' : '#E0F2FE', color: isUnrecoveredLoop ? '#DC2626' : isAuditHaltedCalm ? '#B45309' : isAuditHaltedLive ? '#BE123C' : '#0369A1', whiteSpace: 'nowrap' }}>
                 {verifyHeaderBadgeText}
               </span>
             </div>
@@ -2166,7 +2233,7 @@ export const BranchedPipelineSection = ({
                 </button>
               </div>
 
-              <div style={{ fontSize: '0.6rem', color: isUnrecoveredLoop ? '#DC2626' : isAuditHaltedLive ? '#BE123C' : '#0284C7', fontWeight: 700, borderTop: '1px solid #F1F5F9', paddingTop: '5px' }}>
+              <div style={{ fontSize: '0.6rem', color: isUnrecoveredLoop ? '#DC2626' : isAuditHaltedCalm ? '#475569' : isAuditHaltedLive ? '#BE123C' : '#0284C7', fontWeight: 700, borderTop: '1px solid #F1F5F9', paddingTop: '5px' }}>
                 {verifyFooterText}
               </div>
             </div>

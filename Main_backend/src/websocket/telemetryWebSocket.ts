@@ -405,6 +405,13 @@ export async function broadcastTelemetryToUi(payload: any) {
       ) {
         continue;
       }
+      // Cluster scoping: prevent metrics/node_metrics from other clusters in the same org from jumping UI numbers
+      const hasBoundCluster = Boolean(
+        client.clusterId && client.clusterId !== 'ALL' && client.clusterId !== 'all'
+      );
+      if (hasBoundCluster && payloadClusterId && client.clusterId !== payloadClusterId) {
+        continue;
+      }
       client.send(message);
     }
   }

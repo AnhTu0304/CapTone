@@ -247,18 +247,36 @@ export const OverviewPage = () => {
   const lastStepSigRef = useRef({});
   // Bộ nhớ đệm lưu trữ metrics mới nhất của từng node để tổng hợp số liệu chuẩn xác cho toàn cụm
   const nodeMetricsMapRef = useRef(new Map());
+  const clusterNodeNamesRef = useRef([]);
 
   // Tính toán số liệu CPU / RAM / Disk trung bình có trọng số cho TOÀN BỘ CỤM (tất cả các nodes)
-  const calculateClusterNodeMetrics = useCallback((nodesMap) => {
+  const calculateClusterNodeMetrics = useCallback((nodesMap, activeNodeNames = null) => {
     if (!nodesMap) return null;
     const now = Date.now();
-    let nodes = Array.from(nodesMap.values()).filter(
-      (n) => !n.last_updated || now - n.last_updated < 180000
-    );
+    const activeSet =
+      Array.isArray(activeNodeNames) && activeNodeNames.length > 0
+        ? new Set(activeNodeNames.map((name) => String(name).trim().toLowerCase()))
+        : null;
+
+    let nodes = Array.from(nodesMap.values()).filter((n) => {
+      if (n.last_updated && now - n.last_updated >= 180000) return false;
+      if (activeSet && n.node_name && !activeSet.has(String(n.node_name).trim().toLowerCase())) {
+        return false;
+      }
+      return true;
+    });
     if (nodes.length === 0) {
-      nodes = Array.from(nodesMap.values());
+      nodes = Array.from(nodesMap.values()).filter(
+        (n) => !activeSet || !n.node_name || activeSet.has(String(n.node_name).trim().toLowerCase())
+      );
     }
     if (nodes.length === 0) return null;
+
+    // Prefer genuine NodeResourceCollector / metrics.k8s.io records over pod-bridged fallback rows
+    const genuineNodes = nodes.filter((n) => !n.metadata?.service_id);
+    if (genuineNodes.length > 0) {
+      nodes = genuineNodes;
+    }
 
     let sumUsedCores = 0;
     let sumTotalCores = 0;
@@ -289,10 +307,39 @@ export const OverviewPage = () => {
       node_cpu_cores: sumTotalCores,
       node_ram_percent: Number(clusterRamPct.toFixed(1)),
       node_ram_gb: (sumUsedRamBytes / (1024 * 1024 * 1024)).toFixed(2),
+      node_ram_total_gb: Number((sumTotalRamBytes / (1024 * 1024 * 1024)).toFixed(2)),
       disk: Number(avgDiskPct.toFixed(1)),
       nodes_count: nodes.length,
     };
   }, []);
+
+  // Fallback node summary helper used only while per-node map is still empty (prevents racing/jumping)
+  const applyLatestNodeMetricFallback = useCallback(
+    (nm) => {
+      if (!nm || nodeMetricsMapRef.current.size > 0) return;
+      setNodeTelemetry((prev) => {
+        const next = { ...(prev || {}) };
+        if (nm.node_name === 'cluster') {
+          if (nm.cpu_usage_percent !== undefined) next.node_cpu_percent = Number(nm.cpu_usage_percent);
+          if (nm.ram_usage_percent !== undefined) next.node_ram_percent = Number(nm.ram_usage_percent);
+          if (nm.cpu_cores !== undefined) next.node_cpu_cores = Number(nm.cpu_cores);
+          if (nm.ram_used_bytes) next.node_ram_gb = (Number(nm.ram_used_bytes) / (1024 * 1024 * 1024)).toFixed(2);
+          if (nm.ram_total_bytes) {
+            next.node_ram_total_gb = Number((Number(nm.ram_total_bytes) / (1024 * 1024 * 1024)).toFixed(2));
+          }
+          if (nm.disk_usage_percent !== undefined) next.disk = Number(nm.disk_usage_percent);
+        } else {
+          nodeMetricsMapRef.current.set(nm.node_name || 'default', { ...nm, last_updated: Date.now() });
+          const clusterAgg = calculateClusterNodeMetrics(nodeMetricsMapRef.current, clusterNodeNamesRef.current);
+          if (clusterAgg) {
+            Object.assign(next, clusterAgg);
+          }
+        }
+        return next;
+      });
+    },
+    [calculateClusterNodeMetrics]
+  );
 
   // Chỉ dọn sạch dữ liệu cụm & khôi phục dịch vụ đã lưu khi thực sự ĐỔI SANG CỤM K8s KHÁC
   // (Không xóa selectedWorkload khi isClusterOnline nhấp nháy lúc vừa tải trang hoặc bấm Làm mới!)
@@ -317,6 +364,7 @@ export const OverviewPage = () => {
     setClusterInfo(null);
     setNodeTelemetry(null);
     nodeMetricsMapRef.current.clear();
+    clusterNodeNamesRef.current = [];
     isWsConnectedRef.current = false;
     lastWsBatchAtRef.current = {};
     lastWsPointsSigRef.current = {};
@@ -325,6 +373,12 @@ export const OverviewPage = () => {
     setIsWsConnected(false);
     setIsLoading(false);
   }, [clusterParam]);
+
+  useEffect(() => {
+    clusterNodeNamesRef.current = Array.isArray(clusterInfo?.nodes)
+      ? clusterInfo.nodes.map((n) => n?.name).filter(Boolean)
+      : [];
+  }, [clusterInfo?.nodes]);
 
   // Khi cụm mất kết nối tạm thời: chỉ ngắt cờ WS/loading, giữ nguyên dịch vụ đã chọn để không bị tự nhảy
   useEffect(() => {
@@ -412,15 +466,15 @@ export const OverviewPage = () => {
         }),
 
         // Ưu tiên 2: Chỉ số Node mới nhất cho toàn CỤM K8s (Tổng hợp đúng từ TẤT CẢ các Node đang chạy, không lấy 1 node ngẫu nhiên để tránh nhảy số liệu!)
-        clusterIdClean
-          ? telemetryService
-              .getNodeMetrics({
+        clusterIdClean && typeof telemetryService.getNodeMetrics === 'function'
+          ? Promise.resolve(
+              telemetryService.getNodeMetrics({
                 orgId: orgIdClean,
                 clusterId: clusterIdClean,
                 limit: 12,
                 order: 'desc',
               })
-              .then((val) => {
+            ).then((val) => {
                 if (isStale() || !val?.items?.length) return;
                 // Gom bản ghi mới nhất của TỪNG node_name và nạp vào nodeMetricsMapRef
                 val.items.forEach((item) => {
@@ -435,7 +489,7 @@ export const OverviewPage = () => {
                   }
                 });
 
-                const clusterAgg = calculateClusterNodeMetrics(nodeMetricsMapRef.current);
+                const clusterAgg = calculateClusterNodeMetrics(nodeMetricsMapRef.current, clusterNodeNamesRef.current);
                 if (clusterAgg) {
                   setNodeTelemetry((prev) => ({
                     ...(prev || {}),
@@ -458,11 +512,18 @@ export const OverviewPage = () => {
 
         clusterIdClean
           ? clusterService.getClusterDetail(clusterIdClean, orgIdClean).then((val) => {
-              if (!isStale() && val) setClusterInfo(val);
+              if (!isStale() && val) {
+                clusterNodeNamesRef.current = Array.isArray(val?.nodes)
+                  ? val.nodes.map((n) => n?.name).filter(Boolean)
+                  : [];
+                setClusterInfo(val);
+              }
             })
           : Promise.resolve(),
 
         // Ưu tiên 4: Live Summary bản rút gọn (lite=true, chỉ ~3KB)
+        // Không trải service latest_point (của 1 Pod/Service đơn lẻ) đè lên nodeTelemetry toàn cụm
+        // và không ghi đè lại kết quả nodeMetricsMapRef đã gom trực tiếp theo từng node để tránh nhảy số!
         telemetryService
           .getLiveSummary(currentServiceTarget || undefined, {
             clusterId: clusterIdClean,
@@ -470,26 +531,9 @@ export const OverviewPage = () => {
           })
           .then((data) => {
             if (isStale() || !data) return;
-            setNodeTelemetry((prev) => {
-              const next = { ...(prev || {}), ...(data.latest_point || {}) };
-              if (data.latest_node_metric) {
-                const nm = data.latest_node_metric;
-                if (nm.node_name === 'cluster') {
-                  if (nm.cpu_usage_percent !== undefined) next.node_cpu_percent = Number(nm.cpu_usage_percent);
-                  if (nm.ram_usage_percent !== undefined) next.node_ram_percent = Number(nm.ram_usage_percent);
-                  if (nm.cpu_cores !== undefined) next.node_cpu_cores = Number(nm.cpu_cores);
-                  if (nm.ram_used_bytes) next.node_ram_gb = (Number(nm.ram_used_bytes) / (1024 * 1024 * 1024)).toFixed(2);
-                  if (nm.disk_usage_percent !== undefined) next.disk = Number(nm.disk_usage_percent);
-                } else {
-                  nodeMetricsMapRef.current.set(nm.node_name || 'default', { ...nm, last_updated: Date.now() });
-                  const clusterAgg = calculateClusterNodeMetrics(nodeMetricsMapRef.current);
-                  if (clusterAgg) {
-                    Object.assign(next, clusterAgg);
-                  }
-                }
-              }
-              return next;
-            });
+            if (data.latest_node_metric) {
+              applyLatestNodeMetricFallback(data.latest_node_metric);
+            }
           }),
 
         // Ưu tiên 5: Chuỗi 12 điểm viễn trắc của dịch vụ đang chọn
@@ -662,7 +706,7 @@ export const OverviewPage = () => {
       isFetchingRef.current = false;
       setIsLoading(false);
     }
-  }, [isClusterOnline, clusterParam, orgParam, currentServiceTarget, calculateClusterNodeMetrics]);
+  }, [isClusterOnline, clusterParam, orgParam, currentServiceTarget, calculateClusterNodeMetrics, applyLatestNodeMetricFallback]);
 
   useEffect(() => {
     if (!isClusterOnline) return;
@@ -811,10 +855,18 @@ export const OverviewPage = () => {
             fetchData(true);
           }
 
-          // G. Thông số toàn cụm máy chủ (CPU/RAM/Disk thực tế từ eBPF NodeResourceCollector)
-          // Đảm bảo tổng hợp trọng số của TẤT CẢ các Node đang chạy, không ghi đè đơn lẻ 1 Node để tránh nhảy số!
+          // G. Thông số toàn cụm máy chủ (CPU/RAM/Disk thực tế từ NodeResourceCollector / metrics.k8s.io)
+          // Lọc đúng clusterParam đang chọn, bỏ qua bản ghi giả lập từ pod khi đã có node thật,
+          // và tuyệt đối không lấy HTTP latency của từng service/pod đè lên thẻ Tác tử Agent!
           if (payload.type === 'node_metrics' && payload.data) {
             const raw = payload.data;
+            const activeClusterClean =
+              clusterParam && !String(clusterParam).startsWith('org-') && !String(clusterParam).startsWith('sandbox-')
+                ? String(clusterParam)
+                : null;
+            if (activeClusterClean && raw.cluster_id && String(raw.cluster_id) !== activeClusterClean) {
+              return;
+            }
             const nodeName = raw.node_name || 'default';
             nodeMetricsMapRef.current.set(nodeName, {
               ...(nodeMetricsMapRef.current.get(nodeName) || {}),
@@ -822,7 +874,7 @@ export const OverviewPage = () => {
               last_updated: Date.now(),
             });
 
-            const clusterAgg = calculateClusterNodeMetrics(nodeMetricsMapRef.current);
+            const clusterAgg = calculateClusterNodeMetrics(nodeMetricsMapRef.current, clusterNodeNamesRef.current);
             if (clusterAgg) {
               setNodeTelemetry((prev) => {
                 if (
@@ -830,6 +882,7 @@ export const OverviewPage = () => {
                   prev.node_cpu_percent === clusterAgg.node_cpu_percent &&
                   prev.node_ram_percent === clusterAgg.node_ram_percent &&
                   prev.node_ram_gb === clusterAgg.node_ram_gb &&
+                  prev.node_ram_total_gb === clusterAgg.node_ram_total_gb &&
                   prev.disk === clusterAgg.disk
                 ) {
                   return prev;
@@ -840,38 +893,12 @@ export const OverviewPage = () => {
                 };
               });
             }
-          } else if (payload.type === 'initial_snapshot' && payload.data) {
-            const snap = payload.data;
-            if (snap.latest_node_metric || snap.latest_point) {
-              setNodeTelemetry((prev) => {
-                const next = { ...(prev || {}), ...(snap.latest_point || {}) };
-                const nm = snap.latest_node_metric;
-                if (nm) {
-                  if (nm.node_name === 'cluster') {
-                    if (nm.cpu_usage_percent !== undefined) next.node_cpu_percent = Number(nm.cpu_usage_percent);
-                    if (nm.ram_usage_percent !== undefined) next.node_ram_percent = Number(nm.ram_usage_percent);
-                    if (nm.cpu_cores !== undefined) next.node_cpu_cores = Number(nm.cpu_cores);
-                    if (nm.ram_used_bytes) next.node_ram_gb = (Number(nm.ram_used_bytes) / (1024 * 1024 * 1024)).toFixed(2);
-                    if (nm.disk_usage_percent !== undefined) next.disk = Number(nm.disk_usage_percent);
-                  } else {
-                    nodeMetricsMapRef.current.set(nm.node_name || 'default', { ...nm, last_updated: Date.now() });
-                    const clusterAgg = calculateClusterNodeMetrics(nodeMetricsMapRef.current);
-                    if (clusterAgg) {
-                      Object.assign(next, clusterAgg);
-                    }
-                  }
-                }
-                return next;
-              });
-            }
-          } else if ((payload.type === 'raw_metric' || payload.type === 'metrics') && payload.data) {
-            const raw = payload.data;
-            if (raw.latency !== undefined) {
-              const nextLatency = Number(raw.latency);
-              setNodeTelemetry((prev) => {
-                if (prev && Number(prev.latency) === nextLatency) return prev;
-                return { ...(prev || {}), latency: nextLatency };
-              });
+          } else if (
+            (payload.type === 'initial_state' || payload.type === 'live_pulse' || payload.type === 'initial_snapshot') &&
+            payload.data
+          ) {
+            if (payload.data.latest_node_metric) {
+              applyLatestNodeMetricFallback(payload.data.latest_node_metric);
             }
           }
         },
@@ -888,7 +915,7 @@ export const OverviewPage = () => {
     return () => {
       if (typeof unsubscribe === 'function') unsubscribe();
     };
-  }, [isClusterOnline, currentServiceTarget, clusterParam, fetchData, calculateClusterNodeMetrics]);
+  }, [isClusterOnline, currentServiceTarget, clusterParam, fetchData, calculateClusterNodeMetrics, applyLatestNodeMetricFallback]);
 
   // Dự báo mới nhất ĐÚNG của Service đang chọn (tuyệt đối không fallback sang service khác!)
   const displaySelectedPrediction = useMemo(() => {
@@ -1432,12 +1459,13 @@ export const OverviewPage = () => {
       const tsMs = ts ? new Date(ts).getTime() : 0;
       if (tsMs && tsMs < nowMs - ONE_DAY_MS) return; // Chỉ lấy các hành động trong vòng 24 giờ qua
       const isRecentAction = tsMs > Date.now() - 180000; // Trong vòng 3 phút
+      const isWithinVerifyWindow = !tsMs || tsMs > Date.now() - 10 * 60 * 1000; // Quá 10 phút coi như đã qua cửa sổ hậu kiểm live
 
       // Bảo toàn tính trung thực của lịch sử vòng lặp tự trị MAPE-K:
       // 1. verResult === true: Xác minh hoàn tất và thành công -> "Đã phục hồi" (Xanh).
       // 2. verResult === false hoặc execStatus === 'FAILED': Thất bại -> "Chưa phục hồi" (Đỏ).
       // 3. verResult === null và execStatus === 'SUCCEEDED': Đang chờ 60s hậu kiểm -> "Đang hậu kiểm" (Tuyệt đối không gán nhãn Đã phục hồi sớm!).
-      //    (Chỉ những action cũ > 3 phút không có bảng verification mới coi là đã xong trong quá khứ).
+      //    (Chỉ những action cũ > 3 phút trên sự cố đã đóng hoặc đã quá cửa sổ hậu kiểm > 10 phút không có bản ghi verification mới ngừng quay trạng thái chờ).
       const isActionIncidentResolved =
         (merged.incident_id && resolvedIncidentIds.has(merged.incident_id)) ||
         isIncidentResolved;
@@ -1449,7 +1477,7 @@ export const OverviewPage = () => {
 
       const isVerifiedRecovered =
         verResult === true ||
-        (verResult === null && isExecCompleted && !isRecentAction && isActionIncidentResolved);
+        (verResult === null && isExecCompleted && ((!isRecentAction && isActionIncidentResolved) || !isWithinVerifyWindow));
 
       const isFailedOrUnrecovered =
         execStatus === 'FAILED' ||
@@ -1457,6 +1485,7 @@ export const OverviewPage = () => {
 
       const isVerifying =
         verResult === null &&
+        isWithinVerifyWindow &&
         (isExecCompleted || isAgentAwaitingVerify) &&
         !isVerifiedRecovered &&
         !isFailedOrUnrecovered;
@@ -1818,13 +1847,28 @@ export const OverviewPage = () => {
       isClusterOnline && totalCpuCores > 0
         ? ((liveCpuNum / 100) * totalCpuCores).toFixed(2)
         : '0.00';
+    const rawNodeRamGb =
+      nodeTelemetry?.node_ram_gb !== undefined &&
+      nodeTelemetry.node_ram_gb !== null &&
+      Number(nodeTelemetry.node_ram_gb) > 0
+        ? Number(nodeTelemetry.node_ram_gb)
+        : null;
+    const nodeRamTotalFromTelemetry = Number(nodeTelemetry?.node_ram_total_gb || 0);
+    const nodeRamMatchesCapacity =
+      rawNodeRamGb !== null &&
+      (totalRamGbNum <= 0 ||
+        (rawNodeRamGb <= totalRamGbNum * 1.02 &&
+          (!nodeRamTotalFromTelemetry ||
+            Math.abs(nodeRamTotalFromTelemetry - totalRamGbNum) <= Math.max(0.5, totalRamGbNum * 0.15))));
     const nodeRamGb = !isClusterOnline
       ? '0.00'
-      : nodeTelemetry?.node_ram_gb !== undefined &&
-          nodeTelemetry.node_ram_gb !== null &&
-          Number(nodeTelemetry.node_ram_gb) > 0
-        ? Number(nodeTelemetry.node_ram_gb).toFixed(2)
-        : ((liveRamNum / 100) * totalRamGbNum).toFixed(2);
+      : nodeRamMatchesCapacity
+        ? rawNodeRamGb.toFixed(2)
+        : totalRamGbNum > 0
+          ? ((liveRamNum / 100) * totalRamGbNum).toFixed(2)
+          : rawNodeRamGb !== null
+            ? rawNodeRamGb.toFixed(2)
+            : '0.00';
 
     const diskVal = !isClusterOnline
       ? 0

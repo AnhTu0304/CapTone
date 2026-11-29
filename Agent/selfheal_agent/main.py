@@ -1317,25 +1317,31 @@ class AgentService:
                     self.node_resource_collector.node_name = k8s_nodes[0].name
                 node_snapshot = await asyncio.to_thread(self.node_resource_collector.collect_snapshot)
                 node_disk_pct = node_snapshot.disk_usage_percent
-                await self.ws_client.send(NodeMetricsMessage(data=node_snapshot))
-                record_monitoring_operation("nodes", "success")
 
-                # Multi-node cluster telemetry: Thu thập và phát sóng chỉ số cho các Node khác (như minikube-m02) qua metrics.k8s.io
-                if k8s_nodes and len(k8s_nodes) > 1:
+                # Align all K8s nodes (including primary Minikube/VM node) with metrics.k8s.io when available
+                # so CPU/RAM used & percentage stay consistent with K8s Node capacity instead of mixing host OS /proc values.
+                k8s_metrics: dict[str, dict[str, float]] = {}
+                if k8s_nodes:
                     k8s_metrics = await asyncio.to_thread(self.nodes_collector.get_cluster_node_metrics)
+
+                if k8s_nodes:
+                    primary_name = self.node_resource_collector.node_name
                     for n in k8s_nodes:
                         n_name = getattr(n, "name", None)
-                        if n_name and n_name != self.node_resource_collector.node_name:
-                            usage = k8s_metrics.get(n_name, {})
-                            cpu_used_m = float(usage.get("cpu_millicores", 0.0))
-                            mem_used_b = float(usage.get("memory_bytes", 0.0))
+                        if not n_name:
+                            continue
+                        usage = k8s_metrics.get(n_name, {})
+                        mem_used_b = float(usage.get("memory_bytes", 0.0) or 0.0)
+                        cpu_used_m = float(usage.get("cpu_millicores", 0.0) or 0.0)
+
+                        if mem_used_b > 0:
                             cpu_cap_m = float(getattr(n, "cpu_capacity_millicores", 0) or 12000.0)
                             mem_cap_b = int(getattr(n, "memory_capacity_bytes", 0) or 8163258368)
-
                             cpu_pct = round((cpu_used_m / cpu_cap_m) * 100.0, 2) if cpu_cap_m > 0 else 0.0
                             ram_pct = round((mem_used_b / float(mem_cap_b)) * 100.0, 2) if mem_cap_b > 0 else 0.0
+                            is_local_node = n_name == primary_name
 
-                            other_snap = AgentNodeMetricsData(
+                            k8s_snap = AgentNodeMetricsData(
                                 node_name=n_name,
                                 timestamp=datetime.now(timezone.utc).isoformat(),
                                 cpu_usage_percent=min(100.0, max(0.0, cpu_pct)),
@@ -1344,21 +1350,30 @@ class AgentService:
                                 ram_used_bytes=int(mem_used_b),
                                 ram_available_bytes=max(0, mem_cap_b - int(mem_used_b)),
                                 ram_usage_percent=min(100.0, max(0.0, ram_pct)),
-                                disk_total_bytes=int(getattr(n, "disk_capacity_bytes", 0) or node_snapshot.disk_total_bytes),
+                                disk_total_bytes=(
+                                    node_snapshot.disk_total_bytes
+                                    if is_local_node
+                                    else int(getattr(n, "disk_capacity_bytes", 0) or node_snapshot.disk_total_bytes)
+                                ),
                                 disk_used_bytes=node_snapshot.disk_used_bytes,
                                 disk_available_bytes=node_snapshot.disk_available_bytes,
                                 disk_usage_percent=node_snapshot.disk_usage_percent,
-                                disk_filesystems=[],
-                                net_rx_bytes=0,
-                                net_tx_bytes=0,
-                                net_rx_bytes_per_sec=0.0,
-                                net_tx_bytes_per_sec=0.0,
-                                net_interfaces=[],
+                                disk_filesystems=node_snapshot.disk_filesystems if is_local_node else [],
+                                net_rx_bytes=node_snapshot.net_rx_bytes if is_local_node else 0,
+                                net_tx_bytes=node_snapshot.net_tx_bytes if is_local_node else 0,
+                                net_rx_bytes_per_sec=node_snapshot.net_rx_bytes_per_sec if is_local_node else 0.0,
+                                net_tx_bytes_per_sec=node_snapshot.net_tx_bytes_per_sec if is_local_node else 0.0,
+                                net_interfaces=node_snapshot.net_interfaces if is_local_node else [],
                                 collection_status="OK",
                                 collection_errors={},
                                 metadata={"source": "metrics.k8s.io"},
                             )
-                            await self.ws_client.send(NodeMetricsMessage(data=other_snap))
+                            await self.ws_client.send(NodeMetricsMessage(data=k8s_snap))
+                        elif n_name == primary_name:
+                            await self.ws_client.send(NodeMetricsMessage(data=node_snapshot))
+                else:
+                    await self.ws_client.send(NodeMetricsMessage(data=node_snapshot))
+                record_monitoring_operation("nodes", "success")
             except asyncio.CancelledError:
                 break
             except Exception as node_err:

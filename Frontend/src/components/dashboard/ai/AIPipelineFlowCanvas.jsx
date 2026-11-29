@@ -1190,8 +1190,84 @@ export const AIPipelineFlowCanvas = ({
         latestCompletedAction: null,
       };
 
+  const liveCpuVal = parseFloat(liveMetrics.cpu?.latest) || 0;
+  const liveRamVal = parseFloat(liveMetrics.ram?.latest) || 0;
+  const liveDiskVal = parseFloat(liveMetrics.disk?.latest) || 0;
+  const liveLatVal = parseFloat(liveMetrics.latency?.latest) || 0;
+  const liveReqVal = parseFloat(liveMetrics.request_rate?.latest) || 0;
+  const live5xxVal = parseFloat(liveMetrics.http_5xx_rate?.latest) || 0;
+  const liveRestartsVal = parseFloat(liveMetrics.pod_restart_count?.latest) || 0;
+
+  const ruleEngineChecks = [
+    {
+      id: 'R1',
+      name: t('pipeline.rules.R1Name'),
+      cond: t('pipeline.rules.R1Cond'),
+      value: `${liveCpuVal.toFixed(0)}% / ${liveLatVal.toFixed(0)}ms`,
+      triggered: isAgentConnected && liveCpuVal > 80 && liveLatVal > 200,
+    },
+    {
+      id: 'R2',
+      name: t('pipeline.rules.R2Name'),
+      cond: t('pipeline.rules.R2Cond'),
+      value: `${liveReqVal.toFixed(0)} r/s • ${isAgentConnected ? podCount : 0}p`,
+      triggered: isAgentConnected && liveReqVal > 500 && Number(podCount) <= 2,
+    },
+    {
+      id: 'R3',
+      name: isDbCacheService ? t('pipeline.rules.R3NameDb') : t('pipeline.rules.R3Name'),
+      cond: isDbCacheService ? t('pipeline.rules.R3CondDb') : t('pipeline.rules.R3Cond'),
+      value: `${liveRamVal.toFixed(1)}%`,
+      triggered:
+        isAgentConnected &&
+        (latestIncCauseText.includes('oom') || (!isDbCacheService && liveRamVal > 85)),
+    },
+    {
+      id: 'R4',
+      name: t('pipeline.rules.R4Name'),
+      cond: t('pipeline.rules.R4Cond'),
+      value: `${live5xxVal.toFixed(2)}%`,
+      triggered: isAgentConnected && live5xxVal > 5,
+    },
+    {
+      id: 'R5',
+      name: t('pipeline.rules.R5Name'),
+      cond: t('pipeline.rules.R5Cond'),
+      value: !isAgentConnected
+        ? t('pipeline.rules.R5Offline')
+        : latestIncCauseText.includes('crash') || latestIncCauseText.includes('pod')
+          ? t('pipeline.rules.R5Unstable')
+          : t('pipeline.rules.R5Running'),
+      triggered:
+        isAgentConnected &&
+        openServiceIncidentsCount > 0 &&
+        (latestIncCauseText.includes('crash') || latestIncCauseText.includes('restart') || latestIncCauseText.includes('pod')),
+    },
+    {
+      id: 'R6',
+      name: t('pipeline.rules.R6Name'),
+      cond: t('pipeline.rules.R6Cond'),
+      value: `${liveDiskVal.toFixed(1)}%`,
+      triggered: isAgentConnected && liveDiskVal > 85,
+    },
+  ];
+  const triggeredRuleCount = ruleEngineChecks.filter((r) => r.triggered).length;
+  const isRuleEngineTriggered = triggeredRuleCount > 0;
+
+  const isLiveTelemetryClean = Boolean(
+    isAgentConnected &&
+      isPredictionHealthy &&
+      !isRiskDetected &&
+      !isRuleEngineTriggered &&
+      triggeredRisksList.length === 0 &&
+      liveCpuVal <= 80 &&
+      liveRamVal <= 85 &&
+      liveLatVal <= 600 &&
+      live5xxVal <= 5 &&
+      liveRestartsVal === 0
+  );
+
   const isRcaActive = isAgentConnected && (openServiceIncidentsCount > 0 || (isRiskDetected && !isBenignDbCacheState));
-  const isPolicyActive = isAgentConnected && (isRcaActive || Boolean(latestRecommendation));
   const autoActionStatus = isAgentConnected ? String(latestAutoAction?.execution_status || '').toUpperCase() : '';
   const isAutoActionDone = autoActionStatus === 'SUCCEEDED' || autoActionStatus === 'COMPLETED';
   const isAutoActionInProgress =
@@ -1213,10 +1289,33 @@ export const AIPipelineFlowCanvas = ({
   const isAuditActive =
     isAgentConnected &&
     (isCircuitBreakerTripped || (pipelineContext?.totalPoliciesCount > 0 && pipelineContext?.activePoliciesCount === 0));
+  const isPolicyActive =
+    isAgentConnected &&
+    (isRcaActive || isHitlActive || isAutoActionInProgress || isCircuitBreakerTripped);
+  const isUnknownOrLowSeverityOpen = Boolean(
+    !incCauseRawStr.trim() ||
+      incCauseRawStr.includes('unknown') ||
+      incCauseRawStr.includes('chưa xác định') ||
+      String(latestIncident?.severity || '').toUpperCase() === 'LOW'
+  );
+  // Khi live telemetry đã HEALTHY hoàn toàn & không còn lệnh chạy/chờ HITL (chỉ đang giữ cooldown Circuit Breaker NO_ACTION), làm dịu hiệu ứng cảnh báo
+  const isPipelineCalmCooldown = Boolean(
+    isLiveTelemetryClean &&
+      isCircuitBreakerTripped &&
+      !isHitlActive &&
+      !isAutoActionInProgress &&
+      !isVerifyingInProgress &&
+      isUnknownOrLowSeverityOpen
+  );
+  const isRcaVisualGlow = isRcaActive && !isPipelineCalmCooldown;
+  const isPolicyVisualGlow = isPolicyActive && !isPipelineCalmCooldown;
+  const isAuditVisualGlow = isAuditActive && !isPipelineCalmCooldown;
   const latestTimelineStep = actionTimeline.length > 0 ? actionTimeline[actionTimeline.length - 1] : null;
   const hasUnrecoveredStep =
     isAgentConnected &&
     !isScaleDownOptimization &&
+    !isLiveTelemetryClean &&
+    !isCircuitBreakerTripped &&
     Boolean(latestTimelineStep?.isFailedOrUnrecovered);
   const isVerifyActive = isVerifyingInProgress;
 
@@ -1283,9 +1382,9 @@ export const AIPipelineFlowCanvas = ({
         {
           id: 'edge-policy-audit',
           label: 'AUDIT',
-          color: '#64748B',
-          active: isAuditActive,
-          animating: isAuditActive,
+          color: isPipelineCalmCooldown ? '#94A3B8' : '#64748B',
+          active: isAuditActive && !isPipelineCalmCooldown,
+          animating: isAuditActive && !isPipelineCalmCooldown,
           pathD: (() => {
             const end = { x: BRANCH_X, y: AUDIT_Y + AUDIT_H / 2 };
             const mx = policyOutPort.x + (end.x - policyOutPort.x) * 0.5;
@@ -1297,9 +1396,9 @@ export const AIPipelineFlowCanvas = ({
         {
           id: 'edge-policy-summary',
           label: 'DISPATCH',
-          color: isHitlActive ? '#F59E0B' : isAutoActionActive ? '#10B981' : '#64748B',
-          active: isAutoActionActive || isHitlActive || isAuditActive,
-          animating: isAutoActionInProgress || isHitlActive || isAuditActive,
+          color: isHitlActive ? '#F59E0B' : isAutoActionActive ? '#10B981' : isPipelineCalmCooldown ? '#94A3B8' : '#64748B',
+          active: (isAutoActionActive || isHitlActive || isAuditActive) && !isPipelineCalmCooldown,
+          animating: isAutoActionInProgress || isHitlActive || (isAuditActive && !isPipelineCalmCooldown),
           pathD: `M ${policyOutPort.x} ${policyOutPort.y} L ${BRANCH_X} ${MAIN_MID_Y}`,
         },
       ];
@@ -1346,69 +1445,6 @@ export const AIPipelineFlowCanvas = ({
   const RULE_H = isRuleExpanded ? 150 : 54;
   const RULE_Y = isRuleExpanded ? 30 : 96;
   const RULE_W = 720;
-
-  const liveCpuVal = parseFloat(liveMetrics.cpu?.latest) || 0;
-  const liveRamVal = parseFloat(liveMetrics.ram?.latest) || 0;
-  const liveDiskVal = parseFloat(liveMetrics.disk?.latest) || 0;
-  const liveLatVal = parseFloat(liveMetrics.latency?.latest) || 0;
-  const liveReqVal = parseFloat(liveMetrics.request_rate?.latest) || 0;
-  const live5xxVal = parseFloat(liveMetrics.http_5xx_rate?.latest) || 0;
-
-  const ruleEngineChecks = [
-    {
-      id: 'R1',
-      name: t('pipeline.rules.R1Name'),
-      cond: t('pipeline.rules.R1Cond'),
-      value: `${liveCpuVal.toFixed(0)}% / ${liveLatVal.toFixed(0)}ms`,
-      triggered: isAgentConnected && liveCpuVal > 80 && liveLatVal > 200,
-    },
-    {
-      id: 'R2',
-      name: t('pipeline.rules.R2Name'),
-      cond: t('pipeline.rules.R2Cond'),
-      value: `${liveReqVal.toFixed(0)} r/s • ${isAgentConnected ? podCount : 0}p`,
-      triggered: isAgentConnected && liveReqVal > 500 && Number(podCount) <= 2,
-    },
-    {
-      id: 'R3',
-      name: isDbCacheService ? t('pipeline.rules.R3NameDb') : t('pipeline.rules.R3Name'),
-      cond: isDbCacheService ? t('pipeline.rules.R3CondDb') : t('pipeline.rules.R3Cond'),
-      value: `${liveRamVal.toFixed(1)}%`,
-      triggered:
-        isAgentConnected &&
-        (latestIncCauseText.includes('oom') || (!isDbCacheService && liveRamVal > 85)),
-    },
-    {
-      id: 'R4',
-      name: t('pipeline.rules.R4Name'),
-      cond: t('pipeline.rules.R4Cond'),
-      value: `${live5xxVal.toFixed(2)}%`,
-      triggered: isAgentConnected && live5xxVal > 5,
-    },
-    {
-      id: 'R5',
-      name: t('pipeline.rules.R5Name'),
-      cond: t('pipeline.rules.R5Cond'),
-      value: !isAgentConnected
-        ? t('pipeline.rules.R5Offline')
-        : latestIncCauseText.includes('crash') || latestIncCauseText.includes('pod')
-          ? t('pipeline.rules.R5Unstable')
-          : t('pipeline.rules.R5Running'),
-      triggered:
-        isAgentConnected &&
-        openServiceIncidentsCount > 0 &&
-        (latestIncCauseText.includes('crash') || latestIncCauseText.includes('restart') || latestIncCauseText.includes('pod')),
-    },
-    {
-      id: 'R6',
-      name: t('pipeline.rules.R6Name'),
-      cond: t('pipeline.rules.R6Cond'),
-      value: `${liveDiskVal.toFixed(1)}%`,
-      triggered: isAgentConnected && liveDiskVal > 85,
-    },
-  ];
-  const triggeredRuleCount = ruleEngineChecks.filter((r) => r.triggered).length;
-  const isRuleEngineTriggered = triggeredRuleCount > 0;
 
   // Đường vào Rule Engine (tách nhánh song song đi LÊN từ Bus Viễn Trắc → Cổng trái Rule Engine)
   const ruleInPort = { x: RULE_X, y: RULE_Y + RULE_H / 2 };
@@ -2681,12 +2717,12 @@ export const AIPipelineFlowCanvas = ({
                 <path
                   d={rcaToPolicyPath}
                   fill="none"
-                  stroke={isRcaActive ? '#7C3AED' : '#CBD5E1'}
-                  strokeWidth={isRcaActive ? 2.6 : 2}
+                  stroke={isRcaVisualGlow ? '#7C3AED' : '#CBD5E1'}
+                  strokeWidth={isRcaVisualGlow ? 2.6 : 2}
                   strokeLinecap="round"
-                  strokeDasharray={isRcaActive ? 'none' : '5 3'}
+                  strokeDasharray={isRcaVisualGlow ? 'none' : '5 3'}
                 />
-                {isRcaActive && (
+                {isRcaVisualGlow && (
                   <circle r="4" fill="#7C3AED">
                     <animateMotion path={rcaToPolicyPath} dur="1.5s" repeatCount="indefinite" />
                   </circle>
@@ -3361,8 +3397,8 @@ export const AIPipelineFlowCanvas = ({
                 height: `${RCA_H}px`,
                 backgroundColor: '#FFFFFF',
                 borderRadius: '14px',
-                border: `1.5px solid ${isRcaActive ? '#8B5CF6' : hoveredNode === 'stage-rca' ? '#A78BFA' : '#CBD5E1'}`,
-                boxShadow: isRcaActive
+                border: `1.5px solid ${isRcaVisualGlow ? '#8B5CF6' : hoveredNode === 'stage-rca' ? '#A78BFA' : '#CBD5E1'}`,
+                boxShadow: isRcaVisualGlow
                   ? '0 10px 25px -5px rgba(124, 58, 237, 0.22)'
                   : hoveredNode === 'stage-rca'
                     ? '0 8px 20px rgba(15, 23, 42, 0.09)'
@@ -3385,7 +3421,7 @@ export const AIPipelineFlowCanvas = ({
                   width: '12px',
                   height: '12px',
                   borderRadius: '50%',
-                  backgroundColor: isRcaActive ? '#EF4444' : '#7C3AED',
+                  backgroundColor: isRcaVisualGlow ? '#EF4444' : isPipelineCalmCooldown ? '#94A3B8' : '#7C3AED',
                   border: '2px solid #FFFFFF',
                   boxShadow: '0 0 0 1px #CBD5E1',
                   zIndex: 15,
@@ -3415,7 +3451,7 @@ export const AIPipelineFlowCanvas = ({
                   width: '12px',
                   height: '12px',
                   borderRadius: '50%',
-                  backgroundColor: isRcaActive ? '#7C3AED' : '#94A3B8',
+                  backgroundColor: isRcaVisualGlow ? '#7C3AED' : '#94A3B8',
                   border: '2px solid #FFFFFF',
                   boxShadow: '0 0 0 1px #CBD5E1',
                   zIndex: 15,
@@ -3426,7 +3462,7 @@ export const AIPipelineFlowCanvas = ({
               <div
                 style={{
                   padding: '10px 12px',
-                  backgroundColor: isRcaActive ? '#F5F3FF' : '#F8FAFC',
+                  backgroundColor: isRcaVisualGlow ? '#F5F3FF' : '#F8FAFC',
                   borderBottom: '1px solid #E2E8F0',
                   borderTopLeftRadius: '12px',
                   borderTopRightRadius: '12px',
@@ -3466,20 +3502,24 @@ export const AIPipelineFlowCanvas = ({
                       isScaleDownOptimization
                         ? '#E0F2FE'
                         : openServiceIncidentsCount > 0
-                          ? '#FEE2E2'
+                          ? isPipelineCalmCooldown
+                            ? '#FEF3C7'
+                            : '#FEE2E2'
                           : isBenignDbCacheState
                             ? '#ECFDF5'
-                            : isRcaActive
+                            : isRcaVisualGlow
                               ? '#EDE9FE'
                               : '#ECFDF5',
                     color:
                       isScaleDownOptimization
                         ? '#0369A1'
                         : openServiceIncidentsCount > 0
-                          ? '#DC2626'
+                          ? isPipelineCalmCooldown
+                            ? '#B45309'
+                            : '#DC2626'
                           : isBenignDbCacheState
                             ? '#059669'
-                            : isRcaActive
+                            : isRcaVisualGlow
                               ? '#6D28D9'
                               : '#059669',
                     whiteSpace: 'nowrap',
@@ -3576,8 +3616,8 @@ export const AIPipelineFlowCanvas = ({
                   style={{
                     padding: '8px 10px',
                     borderRadius: '9px',
-                    backgroundColor: isScaleDownOptimization ? '#F0F9FF' : openServiceIncidentsCount > 0 ? '#FEF2F2' : '#F0FDF4',
-                    border: `1px solid ${isScaleDownOptimization ? '#BAE6FD' : openServiceIncidentsCount > 0 ? '#FECACA' : '#BBF7D0'}`,
+                    backgroundColor: isScaleDownOptimization ? '#F0F9FF' : openServiceIncidentsCount > 0 ? (isPipelineCalmCooldown ? '#FFFBEB' : '#FEF2F2') : '#F0FDF4',
+                    border: `1px solid ${isScaleDownOptimization ? '#BAE6FD' : openServiceIncidentsCount > 0 ? (isPipelineCalmCooldown ? '#FDE68A' : '#FECACA') : '#BBF7D0'}`,
                     display: 'flex',
                     flexDirection: 'column',
                     gap: '4px',
@@ -3676,8 +3716,8 @@ export const AIPipelineFlowCanvas = ({
                   style={{
                     padding: '7px 10px',
                     borderRadius: '9px',
-                    backgroundColor: openServiceIncidentsCount > 0 ? '#F5F3FF' : '#F0FDF4',
-                    border: `1px solid ${openServiceIncidentsCount > 0 ? '#DDD6FE' : '#BBF7D0'}`,
+                    backgroundColor: openServiceIncidentsCount > 0 ? (isPipelineCalmCooldown ? '#F8FAFC' : '#F5F3FF') : '#F0FDF4',
+                    border: `1px solid ${openServiceIncidentsCount > 0 ? (isPipelineCalmCooldown ? '#CBD5E1' : '#DDD6FE') : '#BBF7D0'}`,
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
@@ -3685,7 +3725,7 @@ export const AIPipelineFlowCanvas = ({
                   }}
                 >
                   <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: '0.5625rem', fontWeight: 700, color: openServiceIncidentsCount > 0 ? '#6D28D9' : '#15803D', textTransform: 'uppercase' }}>
+                    <div style={{ fontSize: '0.5625rem', fontWeight: 700, color: openServiceIncidentsCount > 0 ? (isPipelineCalmCooldown ? '#475569' : '#6D28D9') : '#15803D', textTransform: 'uppercase' }}>
                       {t('pipeline.canvas.rcaCard.aiRecHeader')}
                     </div>
                     <div
@@ -3707,7 +3747,7 @@ export const AIPipelineFlowCanvas = ({
                       style={{
                         fontSize: '0.6875rem',
                         fontWeight: 800,
-                        color: openServiceIncidentsCount > 0 ? '#4C1D95' : '#166534',
+                        color: openServiceIncidentsCount > 0 ? (isPipelineCalmCooldown ? '#334155' : '#4C1D95') : '#166534',
                         whiteSpace: 'nowrap',
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
@@ -3769,8 +3809,8 @@ export const AIPipelineFlowCanvas = ({
                 height: `${POLICY_H}px`,
                 backgroundColor: '#FFFFFF',
                 borderRadius: '14px',
-                border: `1.5px solid ${isPolicyActive ? '#F59E0B' : hoveredNode === 'stage-policy' ? '#FBBF24' : '#CBD5E1'}`,
-                boxShadow: isPolicyActive
+                border: `1.5px solid ${isPolicyVisualGlow ? '#F59E0B' : hoveredNode === 'stage-policy' ? '#FBBF24' : '#CBD5E1'}`,
+                boxShadow: isPolicyVisualGlow
                   ? '0 10px 24px -5px rgba(245, 158, 11, 0.2)'
                   : hoveredNode === 'stage-policy'
                     ? '0 8px 20px rgba(15, 23, 42, 0.09)'
@@ -3792,7 +3832,7 @@ export const AIPipelineFlowCanvas = ({
                   width: '12px',
                   height: '12px',
                   borderRadius: '50%',
-                  backgroundColor: isPolicyActive ? '#7C3AED' : '#94A3B8',
+                  backgroundColor: isPolicyVisualGlow ? '#7C3AED' : '#94A3B8',
                   border: '2px solid #FFFFFF',
                   boxShadow: '0 0 0 1px #CBD5E1',
                   zIndex: 15,
@@ -3807,7 +3847,7 @@ export const AIPipelineFlowCanvas = ({
                   width: '12px',
                   height: '12px',
                   borderRadius: '50%',
-                  backgroundColor: isPolicyActive ? '#F59E0B' : '#94A3B8',
+                  backgroundColor: isPolicyVisualGlow ? '#F59E0B' : '#94A3B8',
                   border: '2px solid #FFFFFF',
                   boxShadow: '0 0 0 1px #CBD5E1',
                   zIndex: 15,
@@ -3986,11 +4026,21 @@ export const AIPipelineFlowCanvas = ({
                     fontWeight: 800,
                     padding: '1px 6px',
                     borderRadius: '999px',
-                    backgroundColor: autoActionStatus === 'RUNNING' ? '#DBEAFE' : '#D1FAE5',
-                    color: autoActionStatus === 'RUNNING' ? '#1D4ED8' : '#047857',
+                    backgroundColor:
+                      isAutoActive && autoActionStatus === 'RUNNING'
+                        ? '#DBEAFE'
+                        : isAutoActive
+                          ? '#D1FAE5'
+                          : '#F1F5F9',
+                    color:
+                      isAutoActive && autoActionStatus === 'RUNNING'
+                        ? '#1D4ED8'
+                        : isAutoActive
+                          ? '#047857'
+                          : '#64748B',
                   }}
                 >
-                  {autoActionStatus
+                  {isAutoActive && autoActionStatus
                     ? translateExecutionStatusVi(autoActionStatus)
                     : isAgentConnected
                       ? t('pipeline.canvas.branches.ready')
@@ -4001,7 +4051,7 @@ export const AIPipelineFlowCanvas = ({
               <div style={{ padding: '8px 10px', flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
                 <div>
                   <div style={{ fontSize: '0.6875rem', fontWeight: 700, color: '#1E293B', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    {latestAutoAction
+                    {isAutoActive && latestAutoAction
                       ? translateActionToVi(
                           latestAutoAction.display_action_name ||
                             latestAutoAction.action_type_name ||
@@ -4013,7 +4063,7 @@ export const AIPipelineFlowCanvas = ({
                       : t('pipeline.canvas.branches.autoDefaultTitle')}
                   </div>
                   <div style={{ fontSize: '0.6rem', color: '#64748B', marginTop: '2px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    {latestAutoAction
+                    {isAutoActive && latestAutoAction
                       ? t('pipeline.canvas.branches.targetPrefix', { service: selectedService })
                       : t('pipeline.canvas.branches.noAutoOnService', { service: selectedService })}
                   </div>
@@ -4136,8 +4186,8 @@ export const AIPipelineFlowCanvas = ({
                 height: `${AUDIT_H}px`,
                 backgroundColor: '#FFFFFF',
                 borderRadius: '12px',
-                border: `1.5px solid ${isAuditActive ? '#EF4444' : hoveredNode === 'stage-audit' ? '#94A3B8' : '#CBD5E1'}`,
-                boxShadow: isAuditActive
+                border: `1.5px solid ${isAuditVisualGlow ? '#EF4444' : hoveredNode === 'stage-audit' ? '#94A3B8' : '#CBD5E1'}`,
+                boxShadow: isAuditVisualGlow
                   ? '0 8px 18px -4px rgba(239, 68, 68, 0.2)'
                   : '0 3px 10px rgba(15, 23, 42, 0.05)',
                 display: 'flex',
@@ -4147,12 +4197,12 @@ export const AIPipelineFlowCanvas = ({
                 transition: 'border-color 0.2s, box-shadow 0.2s',
               }}
             >
-              <div style={{ position: 'absolute', left: '-5px', top: '50%', transform: 'translateY(-50%)', width: '10px', height: '10px', borderRadius: '50%', backgroundColor: isAuditActive ? '#EF4444' : '#64748B', border: '2px solid #FFFFFF', zIndex: 15 }} />
+              <div style={{ position: 'absolute', left: '-5px', top: '50%', transform: 'translateY(-50%)', width: '10px', height: '10px', borderRadius: '50%', backgroundColor: isAuditVisualGlow ? '#EF4444' : '#64748B', border: '2px solid #FFFFFF', zIndex: 15 }} />
 
               <div
                 style={{
                   padding: '8px 10px',
-                  backgroundColor: isAuditActive ? '#FEF2F2' : '#F8FAFC',
+                  backgroundColor: isAuditVisualGlow ? '#FEF2F2' : '#F8FAFC',
                   borderBottom: '1px solid #E2E8F0',
                   borderTopLeftRadius: '10px',
                   borderTopRightRadius: '10px',
@@ -4162,7 +4212,7 @@ export const AIPipelineFlowCanvas = ({
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                  <ScrollText size={14} color={isAuditActive ? '#DC2626' : '#475569'} />
+                  <ScrollText size={14} color={isAuditVisualGlow ? '#DC2626' : '#475569'} />
                   <span style={{ fontSize: '0.7rem', fontWeight: 800, color: '#1E293B' }}>{t('pipeline.canvas.branches.auditHeader')}</span>
                 </div>
                 <span
@@ -4171,8 +4221,8 @@ export const AIPipelineFlowCanvas = ({
                     fontWeight: 700,
                     padding: '1px 6px',
                     borderRadius: '999px',
-                    backgroundColor: isAuditActive ? '#FEE2E2' : '#F1F5F9',
-                    color: isAuditActive ? '#DC2626' : '#64748B',
+                    backgroundColor: isAuditVisualGlow ? '#FEE2E2' : isPipelineCalmCooldown ? '#FEF3C7' : '#F1F5F9',
+                    color: isAuditVisualGlow ? '#DC2626' : isPipelineCalmCooldown ? '#B45309' : '#64748B',
                   }}
                 >
                   {isCircuitBreakerTripped ? 'NO_ACTION' : t('pipeline.canvas.branches.safe')}
@@ -4242,9 +4292,9 @@ export const AIPipelineFlowCanvas = ({
                     <span style={{ fontWeight: 700, color: '#92400E' }}>{t('pipeline.canvas.branches.compactItem2')}</span>
                     <span style={{ fontWeight: 700, color: isHitlActive ? '#D97706' : '#64748B' }}>{t('pipeline.canvas.branches.compactWait', { count: pendingApprovalsCount > 0 ? pendingApprovalsCount : 0 })}</span>
                   </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 8px', borderRadius: '7px', backgroundColor: isAuditActive ? '#FEF2F2' : '#F8FAFC', border: isAuditActive ? '1px solid #FECACA' : '1px solid #E2E8F0' }}>
-                    <span style={{ fontWeight: 700, color: '#991B1B' }}>{t('pipeline.canvas.branches.compactItem3')}</span>
-                    <span style={{ fontWeight: 700, color: isAuditActive ? '#DC2626' : '#64748B' }}>{isCircuitBreakerTripped ? t('pipeline.canvas.branches.compactTripped') : t('pipeline.canvas.branches.compactNormal')}</span>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 8px', borderRadius: '7px', backgroundColor: isAuditVisualGlow ? '#FEF2F2' : isPipelineCalmCooldown ? '#FFFBEB' : '#F8FAFC', border: isAuditVisualGlow ? '1px solid #FECACA' : isPipelineCalmCooldown ? '1px solid #FDE68A' : '1px solid #E2E8F0' }}>
+                    <span style={{ fontWeight: 700, color: isAuditVisualGlow ? '#991B1B' : isPipelineCalmCooldown ? '#92400E' : '#475569' }}>{t('pipeline.canvas.branches.compactItem3')}</span>
+                    <span style={{ fontWeight: 700, color: isAuditVisualGlow ? '#DC2626' : isPipelineCalmCooldown ? '#B45309' : '#64748B' }}>{isCircuitBreakerTripped ? t('pipeline.canvas.branches.compactTripped') : t('pipeline.canvas.branches.compactNormal')}</span>
                   </div>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '7px', borderTop: '1px solid #F1F5F9', fontSize: '0.68rem', fontWeight: 800, color: '#0F766E' }}>

@@ -570,4 +570,139 @@ describe('Diagram 2 Branched Pipeline Architecture (Full 01->03 + 4 Agents -> 16
     fireEvent.click(screen.getByTestId('d2-metric-pill-all'));
     expect(screen.getByTestId('d2-metric-readout').textContent).toMatch(/Nhấn biểu đồ/i);
   });
+
+  test('does NOT highlight false unrecovered loop, fake History evidence, or stale AUTO success when live SLA is clean under NO_ACTION cooldown', () => {
+    const mockHealthySummaries = [
+      { key: 'cpu', latest: '4.0', avg: '4.0', max: '6.0' },
+      { key: 'ram', latest: '33.0', avg: '33.0', max: '35.0' },
+      { key: 'disk', latest: '12.0', avg: '12.0', max: '12.0' },
+      { key: 'latency', latest: '1.0', avg: '1.0', max: '2.0' },
+      { key: 'http_5xx_rate', latest: '0.0', avg: '0.0', max: '0.0' },
+      { key: 'pod_restart_count', latest: '0', avg: '0', max: '0' },
+      { key: 'replica_count', latest: '2', avg: '2', max: '2' },
+    ];
+
+    const { rerender } = render(
+      <AIPipelineFlowCanvas
+        selectedService="ecommerce-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={2}
+        seriesSummaries={mockHealthySummaries}
+        pipelineContext={{
+          openServiceIncidentsCount: 1,
+          totalServiceIncidentsCount: 17,
+          activePoliciesCount: 7,
+          autoPoliciesCount: 5,
+          hitlPoliciesCount: 2,
+          pendingServiceApprovalsCount: 0,
+          isCircuitBreakerTripped: true,
+          policyMeta: { cooldownSec: 60 },
+          latestIncident: {
+            id: 'inc-unknown-cb',
+            root_cause: 'UNKNOWN',
+            severity: 'LOW',
+            status: 'OPEN',
+            title: 'UNKNOWN trên dịch vụ ecommerce-store-app',
+          },
+          latestRecommendation: {
+            action: 'NO_ACTION',
+            reasoning: 'Chưa đủ bằng chứng — Ngắt mạch an toàn',
+          },
+          latestAutoAction: {
+            id: 'act-old-auto',
+            action_code: 'SCALE_REPLICAS',
+            execution_mode: 'AUTO',
+            execution_status: 'SUCCEEDED',
+          },
+          rcaAgentsSummary: {
+            metricsSub: '12 bước thực',
+            logSub: '0 lỗi log',
+            k8sEventSub: 'Không bất thường',
+            historySub: '17 lịch sử DV',
+            rcaConfidencePct: 30,
+          },
+          recoveryStats: {
+            totalActions: 23,
+            succeededCount: 7,
+            failedCount: 16,
+            runningCount: 0,
+            verifyingCount: 0,
+            successRate: 30,
+          },
+          actionTimeline: [
+            {
+              id: 'step-23',
+              stepIndex: 23,
+              actionLabelVi: 'Rollback phiên bản',
+              verdictLabel: 'Chưa phục hồi',
+              isFailedOrUnrecovered: true,
+              isVerifiedRecovered: false,
+              isVerifying: false,
+              timeStr: '12:50:00',
+            },
+          ],
+        }}
+      />
+    );
+
+    // Sơ đồ 1 (thu gọn + mở rộng): Nhánh AUTO không hiện nhầm "Thành công" cũ khi đang Circuit Breaker NO_ACTION
+    fireEvent.click(screen.getByTestId('d2-toggle-all-btn'));
+    const autoStageCard = screen.getByText('Nhánh AUTO • K8s Agent').closest('[data-inspector-trigger="true"]');
+    expect(autoStageCard.textContent).toMatch(/Sẵn sàng/i);
+    expect(autoStageCard.textContent).not.toMatch(/Thành công/i);
+
+    // Multi-Agent RCA & Policy Engine & Audit giữ viền dịu (#CBD5E1) thay vì bật sáng cảnh báo nóng khi telemetry sạch
+    const rcaStageCard = screen.getByText('Multi-Agent RCA').closest('[data-inspector-trigger="true"]');
+    const policyStageCard = screen.getByText('Policy Engine').closest('[data-inspector-trigger="true"]');
+    const auditStageCard = screen.getByText('Circuit Breaker & Audit').closest('[data-inspector-trigger="true"]');
+    expect(rcaStageCard.style.border).toMatch(/#CBD5E1|rgb\(203, 213, 225\)/i);
+    expect(policyStageCard.style.border).toMatch(/#CBD5E1|rgb\(203, 213, 225\)/i);
+    expect(auditStageCard.style.border).toMatch(/#CBD5E1|rgb\(203, 213, 225\)/i);
+
+    // Chuyển sang Sơ đồ 2: 07 Hậu Kiểm không báo đỏ CHƯA HỒI PHỤC & không leo thang Vòng lặp 2 khi 4 tiêu chí SLA đang sạch
+    fireEvent.click(screen.getByTestId('switch-diagram-2'));
+    expect(screen.getByTestId('d2-verify-status-badge').textContent).toMatch(/23 THỬ • NGẮT MẠCH/i);
+    expect(screen.getByTestId('d2-verify-status-badge').textContent).not.toMatch(/CHƯA HỒI PHỤC/i);
+    expect(screen.getByTestId('d2-verify-card').textContent).not.toMatch(/Quay về 04B Re-RCA/i);
+    expect(screen.getByTestId('d2-causes-compact').textContent).not.toMatch(/Re-RCA sau Action/i);
+
+    // History Agent không gắn sai 'Có bằng chứng' khi không có ca tương tự và live metric đang sạch
+    expect(screen.getByTestId('d2-agent-history').textContent).toMatch(/Đã đối chiếu/i);
+    expect(screen.getByTestId('d2-agent-history').textContent).not.toMatch(/Có bằng chứng/i);
+
+    // Khi incident đã RESOLVED hết (0 OPEN) -> Policy Engine ở Sơ đồ 1 vẫn giữ viền dịu (không sáng từ recommendation cũ)
+    fireEvent.click(screen.getByTestId('switch-diagram-1'));
+    rerender(
+      <AIPipelineFlowCanvas
+        selectedService="ecommerce-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={2}
+        seriesSummaries={mockHealthySummaries}
+        pipelineContext={{
+          openServiceIncidentsCount: 0,
+          totalServiceIncidentsCount: 17,
+          activePoliciesCount: 7,
+          autoPoliciesCount: 5,
+          hitlPoliciesCount: 2,
+          pendingServiceApprovalsCount: 0,
+          isCircuitBreakerTripped: false,
+          latestIncident: null,
+          lastResolvedIncident: { id: 'inc-old', root_cause: 'UNKNOWN', status: 'RESOLVED' },
+          latestRecommendation: { action: 'NO_ACTION', reasoning: 'Old' },
+          latestAutoAction: null,
+          recoveryStats: { totalActions: 23, succeededCount: 7, failedCount: 16, runningCount: 0, verifyingCount: 0, successRate: 30 },
+          actionTimeline: [],
+        }}
+      />
+    );
+    expect(screen.getByText('Policy Engine').closest('[data-inspector-trigger="true"]').style.border).toMatch(
+      /#CBD5E1|rgb\(203, 213, 225\)/i
+    );
+  });
 });
