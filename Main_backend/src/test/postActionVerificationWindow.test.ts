@@ -297,4 +297,204 @@ describe('Post-action recovery verification window & pre-action sample filtering
     assert.strictEqual(finalizedCalls[0].verification.details.status, 'VERIFIED_HEALTHY');
     assert.strictEqual(finalizedCalls[0].verification.details.excluded_pre_action_samples, 5);
   });
+
+  test('RecoveryVerificationService thresholds align with RuleEngine (CPU+Lat gap, 5xx > 5%, RAM > 85%, restart delta)', () => {
+    const clean = RecoveryVerificationService.evaluateSampleHealth({
+      cpu: 28,
+      ram: 52,
+      disk: 25,
+      latency: 110,
+      request_rate: 80,
+      http_5xx_rate: 0,
+      pod_restart_count: 0,
+      is_healthy: true,
+      http_health_check: true,
+    });
+    assert.strictEqual(clean.healthy, true);
+
+    // Gap case 1: CPU 82% + Latency 210ms (Rule 1) must fail recovery instead of waiting for 90%/600ms
+    const cpuLatPaired = RecoveryVerificationService.evaluateSampleHealth({
+      cpu: 82,
+      ram: 45,
+      disk: 20,
+      latency: 210,
+      request_rate: 20,
+      http_5xx_rate: 0,
+    });
+    assert.strictEqual(cpuLatPaired.healthy, false);
+
+    // Gap case 2: CPU 45% + Latency 290ms (Rule 1 latency congestion) must fail recovery
+    const latCongestion = RecoveryVerificationService.evaluateSampleHealth({
+      cpu: 45,
+      ram: 45,
+      disk: 20,
+      latency: 290,
+      request_rate: 20,
+      http_5xx_rate: 0,
+    });
+    assert.strictEqual(latCongestion.healthy, false);
+
+    // Gap case 3: 5xx > 5% at >= 5 req/s must fail recovery
+    const err5xxGap = RecoveryVerificationService.evaluateSampleHealth({
+      cpu: 30,
+      ram: 40,
+      disk: 20,
+      latency: 120,
+      request_rate: 25,
+      http_5xx_rate: 7.5,
+    });
+    assert.strictEqual(err5xxGap.healthy, false);
+
+    // Gap case 4: RAM > 85% on non-DB workload must fail recovery
+    const ramGap = RecoveryVerificationService.evaluateSampleHealth(
+      { cpu: 30, ram: 87, disk: 20, latency: 90, request_rate: 10, http_5xx_rate: 0 },
+      { isDatabaseWorkload: false }
+    );
+    assert.strictEqual(ramGap.healthy, false);
+
+    // Gap case 5: Any new pod restart inside verification sequence is never excused as an early blip
+    const restartSeq: ITelemetrySample[] = Array.from({ length: 8 }, (_, idx) => ({
+      cpu: 20,
+      ram: 40,
+      disk: 15,
+      latency: 60,
+      request_rate: 15,
+      http_5xx_rate: 0,
+      pod_restart_count: idx >= 1 ? 1 : 0,
+      is_healthy: true,
+      http_health_check: true,
+    }));
+    assert.strictEqual(RecoveryVerificationService.evaluateSequenceRecovery(restartSeq).healthy, false);
+  });
+
+  test('verifyPendingActionsOnFallback resolves pending verification after 120s with >= 3 samples and avoids auto-resolving open incidents', async () => {
+    const executedSql: string[] = [];
+    const finalizedCalls: any[] = [];
+    const completed125sAgoMs = Date.now() - 125_000;
+
+    mock.method(WorkloadModel, 'resolveK8sTarget', async (svc: string) => ({
+      targetName: svc,
+      workloadId: null,
+      namespace: 'test-lab',
+      workloadType: 'Deployment',
+    }));
+    mock.method(HealingActionModel, 'finalizeRecoveryVerificationOutcome', async (id: string, verification: any) => {
+      finalizedCalls.push({ id, verification });
+      return { id };
+    });
+    mock.method(pool, 'query', async (sql: string) => {
+      if (typeof sql === 'string') {
+        executedSql.push(sql);
+        if (sql.includes('FROM healing_actions h') && sql.includes('AS effective_completed_at')) {
+          return {
+            rows: [
+              {
+                id: 'act-scale-fallback-1',
+                incident_id: 'inc-scale-fallback-1',
+                action_code: 'SCALE_REPLICAS',
+                action_result: { agent_status: 'COMPLETED', details: { rollout_settled: false } },
+                effective_completed_at: new Date(completed125sAgoMs).toISOString(),
+              },
+            ],
+            rowCount: 1,
+          } as any;
+        }
+      }
+      return { rows: [], rowCount: 0 } as any;
+    });
+
+    // Only 4 post-settling samples (>= 3) with Rule-1 congestion (CPU 45%, Latency 310ms), 125s after completion
+    const firstPostMs = completed125sAgoMs + 25_000 + 5_000;
+    const congestedBatch: ITelemetrySample[] = Array.from({ length: 12 }, (_, idx) => {
+      const sampleMs = firstPostMs + (idx - 8) * 5_000;
+      return {
+        cpu: 45,
+        ram: 48,
+        disk: 15,
+        request_rate: 25,
+        latency: 310,
+        http_5xx_rate: 0,
+        pod_restart_count: 0,
+        replica_count: 3,
+        time_bucket: new Date(sampleMs).toISOString(),
+      };
+    });
+
+    await TelemetryPipelineService.verifyPendingActionsOnFallback('ecommerce-store-app', CLUSTER_ID, congestedBatch, ORG_ID);
+
+    assert.strictEqual(finalizedCalls.length, 1);
+    assert.strictEqual(finalizedCalls[0].verification.verified, false);
+    assert.strictEqual(finalizedCalls[0].verification.details.status, 'VERIFICATION_FAILED');
+    assert.ok(
+      !executedSql.some((q) => q.includes("SET status = 'RESOLVED'")),
+      'Fallback verifier must never resolve open incidents when anomalies remain'
+    );
+  });
+
+  test('evaluatePolicyAndTriggerAutonomousHealing checks GREATEST(agent_completed_at, completed_at) for post-verification cooldown', async () => {
+    const executedSql: string[] = [];
+
+    mock.method(WorkloadModel, 'resolveK8sTarget', async (svc: string) => ({
+      targetName: svc,
+      workloadId: null,
+      namespace: 'test-lab',
+      workloadType: 'Deployment',
+    }));
+    mock.method(pool, 'query', async (sql: string) => {
+      if (typeof sql === 'string') {
+        executedSql.push(sql);
+        if (sql.includes('FROM healing_policies p')) {
+          return {
+            rows: [
+              {
+                policy_id: 'pol-scale-1',
+                organization_id: ORG_ID,
+                policy_name: 'POL-SCALE-OUT-TRAFFIC',
+                execution_mode: 'AUTO',
+                risk_level: 'LOW',
+                confidence_threshold: 0.45,
+                cooldown_seconds: 60,
+                max_retries: 2,
+                requires_approval: false,
+                is_active: true,
+                environment_id: ENV_ID,
+                action_type_id: 'act-type-scale',
+                action_code: 'SCALE_REPLICAS',
+                action_name: 'SCALE_REPLICAS',
+                default_risk_level: 'LOW',
+              },
+            ],
+            rowCount: 1,
+          } as any;
+        }
+        if (sql.includes('FROM healing_actions h') && sql.includes('GREATEST')) {
+          return {
+            rows: [{ id: 'recent-verified-scale', execution_status: 'COMPLETED', completed_at: new Date().toISOString() }],
+            rowCount: 1,
+          } as any;
+        }
+      }
+      return { rows: [], rowCount: 0 } as any;
+    });
+
+    await TelemetryPipelineService.evaluatePolicyAndTriggerAutonomousHealing(
+      {
+        incident_id: 'inc-cd-1',
+        recommendation_id: 'rec-cd-1',
+        environment_id: ENV_ID,
+        organization_id: ORG_ID,
+        root_cause: { cause: 'CPU saturation', confidence: 0.9, severity: 'HIGH' },
+        recommendation: { action: 'SCALE_REPLICAS', reason: 'Scale up', priority: 'HIGH' },
+      } as any,
+      'ecommerce-store-app'
+    );
+
+    const cooldownSql = executedSql.find((q) => q.includes('FROM healing_actions h') && q.includes('JOIN environments e'));
+    assert.ok(cooldownSql, 'Expected policy cooldown SQL query');
+    assert.match(cooldownSql!, /GREATEST\(/i);
+    assert.ok(
+      !executedSql.some((q) => q.includes('INSERT INTO healing_actions')),
+      'Must respect cooldown after verification completes instead of spawning back-to-back scale-up'
+    );
+  });
 });

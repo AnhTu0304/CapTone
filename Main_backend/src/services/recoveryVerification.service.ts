@@ -62,6 +62,15 @@ export class RecoveryVerificationService {
   public static readonly POST_ROLLOUT_SETTLED_GRACE_SECONDS = 10;
   public static readonly POST_ROLLOUT_UNSETTLED_GRACE_SECONDS = 25;
   public static readonly MIN_POST_ACTION_SEQUENCE_SAMPLES = 6;
+  public static readonly CPU_PAIRED_THRESHOLD_PCT = 80;
+  public static readonly LATENCY_PAIRED_THRESHOLD_MS = 200;
+  public static readonly CPU_CRITICAL_PCT = 85;
+  public static readonly LATENCY_CONGESTION_THRESHOLD_MS = 250;
+  public static readonly LATENCY_CONGESTION_CPU_PCT = 35;
+  public static readonly LATENCY_HARD_THRESHOLD_MS = 350;
+  public static readonly RAM_CRITICAL_PCT = 85;
+  public static readonly DISK_CRITICAL_PCT = 85;
+  public static readonly HTTP_5XX_CRITICAL_PCT = 5;
 
   private static readonly ROLLOUT_SENSITIVE_ACTIONS = new Set([
     'ROLLBACK_DEPLOYMENT',
@@ -278,18 +287,32 @@ export class RecoveryVerificationService {
       sample.http_health_check !== false &&
       sample.is_healthy !== false;
 
-    if (cpu >= 90) violations.push(`CPU quá tải (${cpu}%)`);
-    if (ram >= 90 && !isBenignDbRam) violations.push(`RAM cạn kiệt (${ram}%)`);
-    if (disk >= 90) violations.push(`Ổ đĩa đầy (${disk}%)`);
-    if (latency >= 600) violations.push(`Độ trễ quá cao (${Math.round(latency)}ms)`);
+    if (cpu >= this.CPU_CRITICAL_PCT) {
+      violations.push(`CPU quá tải (${cpu}%)`);
+    } else if (cpu > this.CPU_PAIRED_THRESHOLD_PCT && latency > this.LATENCY_PAIRED_THRESHOLD_MS) {
+      violations.push(`Bão hòa CPU + Độ trễ (CPU ${cpu}%, Latency ${Math.round(latency)}ms)`);
+    }
 
-    // HTTP 5xx check: distinguish micro-sample from true error spike
+    if (ram > this.RAM_CRITICAL_PCT && !isBenignDbRam) violations.push(`RAM cạn kiệt (${ram}%)`);
+    if (disk > this.DISK_CRITICAL_PCT) violations.push(`Ổ đĩa đầy (${disk}%)`);
+
+    if (latency >= this.LATENCY_HARD_THRESHOLD_MS) {
+      violations.push(`Độ trễ quá cao (${Math.round(latency)}ms)`);
+    } else if (latency > this.LATENCY_CONGESTION_THRESHOLD_MS && cpu > this.LATENCY_CONGESTION_CPU_PCT) {
+      violations.push(`Nghẽn độ trễ + CPU (Latency ${Math.round(latency)}ms, CPU ${cpu}%)`);
+    }
+
+    // HTTP 5xx check: align >5% threshold with Rule Engine while distinguishing micro-sample noise
     if (err5xx > 0) {
-      if (reqRate >= 5.0 && err5xx >= 15.0) {
+      if (reqRate >= 5.0 && err5xx > this.HTTP_5XX_CRITICAL_PCT) {
         violations.push(`Tỷ lệ lỗi HTTP 5xx cao (${err5xx}% tại ${reqRate} req/s)`);
       } else if (reqRate < 5.0 && err5xx >= 50.0) {
         violations.push(`Tỷ lệ lỗi HTTP 5xx nghiêm trọng (${err5xx}% tại mẫu nhỏ ${reqRate} req/s)`);
       }
+    }
+
+    if (options?.baselineRestartCount !== undefined && restartDelta >= 1) {
+      violations.push(`Pod khởi động lại ${restartDelta} lần trong cửa sổ hậu kiểm`);
     }
 
     if (sample.http_health_check === false) {
@@ -371,6 +394,7 @@ export class RecoveryVerificationService {
           r.includes('HTTP 5xx') ||
           r.includes('Health Check') ||
           r.includes('không khỏe mạnh') ||
+          r.includes('khởi động lại') ||
           r.includes('Ổ đĩa') ||
           (r.includes('RAM cạn kiệt') && !options?.isDatabaseWorkload)
       )
@@ -381,7 +405,7 @@ export class RecoveryVerificationService {
       sampleViolations.length === 1 &&
       !hasTailViolation &&
       !hasHardFault &&
-      avgLatencyMs < 600
+      avgLatencyMs < this.LATENCY_CONGESTION_THRESHOLD_MS
     ) {
       return {
         healthy: true,
@@ -771,5 +795,37 @@ export class RecoveryVerificationService {
       incidentResolved,
       details,
     };
+  }
+
+  /**
+   * Broadcast post-action recovery verification conclusion to scoped UI WebSocket clients.
+   */
+  public static broadcastRecoveryVerified(payload: {
+    actionId: string;
+    incidentId?: string | null;
+    serviceId: string;
+    organizationId?: string | null;
+    clusterId?: string | null;
+    verified: boolean;
+    message?: string | null;
+  }): void {
+    if (!payload.organizationId) return;
+    Promise.resolve(
+      broadcastTelemetryToUi({
+        type: 'recovery_verified',
+        data: {
+          action_id: payload.actionId,
+          incident_id: payload.incidentId || undefined,
+          service_id: payload.serviceId,
+          target_name: payload.serviceId,
+          organization_id: payload.organizationId,
+          cluster_id: payload.clusterId || undefined,
+          verified: Boolean(payload.verified),
+          status: payload.verified ? 'VERIFIED_HEALTHY' : 'VERIFICATION_FAILED',
+          message: payload.message || undefined,
+          timestamp: new Date().toISOString(),
+        },
+      })
+    ).catch(() => {});
   }
 }

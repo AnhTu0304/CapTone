@@ -369,6 +369,15 @@ export class TelemetryPipelineService {
               batchPointsSnapshot,
               batchOrgId
             );
+          } else {
+            // Fallback: if RCA was triggered but AI Backend returned null/failed, or non-RCA anomalies remained,
+            // still verify pending completed actions without auto-closing incidents prematurely.
+            await TelemetryPipelineService.verifyPendingActionsOnFallback(
+              normalizedServiceId,
+              batchClusterId,
+              batchPointsSnapshot,
+              batchOrgId
+            );
           }
         } catch (bgErr: any) {
           console.error(`[TelemetryPipeline] Async GRU/RCA error on ${normalizedServiceId}:`, bgErr?.message || bgErr);
@@ -379,6 +388,216 @@ export class TelemetryPipelineService {
     } finally {
       this.isProcessingService[lockKey] = false;
     }
+  }
+
+  /**
+   * Shared post-action verification evaluator for both full recovery batches (auto-resolve)
+   * and fallback anomaly/RCA-failure batches (verification only, no incident close).
+   */
+  private static async verifyPendingActionsForBatch(params: {
+    serviceId: string;
+    clusterId?: string | null;
+    providedSequence?: any[];
+    scopedOrgId: string;
+    targetAliasesLower: string[];
+    validTargetWorkloadId: string | null;
+    canonicalTargetName: string;
+    minAgeSeconds: number;
+    resolveIncidentOnPass: boolean;
+  }): Promise<void> {
+    const {
+      serviceId,
+      clusterId,
+      providedSequence,
+      scopedOrgId,
+      targetAliasesLower,
+      validTargetWorkloadId,
+      canonicalTargetName,
+      minAgeSeconds,
+      resolveIncidentOnPass,
+    } = params;
+
+    const unverifiedSuccRes = await pool.query(
+      `SELECT h.id, h.incident_id,
+              act.code AS action_code,
+              h.result AS action_result,
+              COALESCE(
+                h.completed_at,
+                NULLIF(h.result->>'agent_completed_at', '')::timestamptz,
+                h.started_at,
+                h.created_at
+              ) AS effective_completed_at
+       FROM healing_actions h
+       JOIN environments e ON e.id = h.environment_id
+       LEFT JOIN healing_action_types act ON act.id = h.action_type_id
+       WHERE e.organization_id = $3::uuid
+         AND (
+           (h.execution_status = 'RUNNING' AND COALESCE(h.result->>'agent_status', '') IN ('COMPLETED', 'SUCCEEDED')
+            AND COALESCE((h.result->>'agent_completed_at')::timestamptz, h.started_at, NOW()) <= NOW() - ($4 || ' seconds')::interval)
+           OR (h.execution_status::text IN ('COMPLETED', 'SUCCEEDED') AND h.completed_at IS NOT NULL AND h.completed_at <= NOW() - ($4 || ' seconds')::interval AND h.completed_at >= NOW() - interval '60 minutes')
+         )
+         AND (
+           LOWER(COALESCE(h.target_name, '')) = ANY($1)
+           OR ($2::text IS NOT NULL AND h.target_id::text = $2)
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM recovery_verifications rv
+           WHERE rv.healing_action_id = h.id
+         );`,
+      [targetAliasesLower, validTargetWorkloadId, scopedOrgId, `${minAgeSeconds}`]
+    );
+    const seq = Array.isArray(providedSequence) ? providedSequence : [];
+    const isDbCacheTarget =
+      isDatabaseCacheWorkload(canonicalTargetName) || isDatabaseCacheWorkload(serviceId);
+    const untimedSeqEval = RecoveryVerificationService.evaluateSequenceRecovery(seq, {
+      isDatabaseWorkload: isDbCacheTarget,
+      baselineRestartCount: seq.length > 0 ? Number(seq[0]?.pod_restart_count ?? 0) : 0,
+    });
+
+    for (const succRow of unverifiedSuccRes.rows) {
+      const completedAtDate = succRow.effective_completed_at ? new Date(succRow.effective_completed_at) : null;
+      const elapsedMs =
+        completedAtDate && !isNaN(completedAtDate.getTime())
+          ? Math.max(0, Date.now() - completedAtDate.getTime())
+          : 0;
+      const graceSec = RecoveryVerificationService.getActionSettlingCooldownSeconds(
+        succRow.action_code,
+        succRow.action_result
+      );
+      const postFilter = RecoveryVerificationService.filterPostActionSamples(
+        seq,
+        completedAtDate,
+        graceSec
+      );
+
+      let evalSeq = seq;
+      let rowViolations = untimedSeqEval.violations;
+      let rowHealthy = seq.length >= 12 && untimedSeqEval.healthy;
+
+      if (postFilter.hasTimestamps) {
+        const minRequiredSamples =
+          elapsedMs >= 120_000
+            ? 3
+            : RecoveryVerificationService.MIN_POST_ACTION_SEQUENCE_SAMPLES;
+        if (postFilter.filtered.length < minRequiredSamples && elapsedMs < 180_000) {
+          // Wait for next batch unless >=120s elapsed with >=3 samples or 180s failsafe reached
+          continue;
+        }
+        evalSeq = postFilter.filtered;
+        if (evalSeq.length === 0) {
+          rowViolations = ['Không có mẫu viễn trắc hậu hành động sau thời gian ổn định'];
+          rowHealthy = false;
+        } else {
+          const filteredEval = RecoveryVerificationService.evaluateSequenceRecovery(evalSeq, {
+            isDatabaseWorkload: isDbCacheTarget,
+            baselineRestartCount: Number(evalSeq[0]?.pod_restart_count ?? 0),
+          });
+          rowViolations = filteredEval.violations;
+          rowHealthy = filteredEval.healthy;
+        }
+
+        // Never stamp a premature failure before 65s
+        if (!rowHealthy && elapsedMs < 65_000) {
+          continue;
+        }
+      }
+
+      const tsCheck = RecoveryVerificationService.validateTimestampSequence(evalSeq);
+      const observationDurationMs = tsCheck.valid && tsCheck.durationMs > 0
+        ? tsCheck.durationMs
+        : (seq.length >= 12 ? 60000 : Math.max(5000, evalSeq.length * 5000));
+
+      const verMsg = rowHealthy
+        ? `Hậu kiểm thành công sau chu kỳ ${evalSeq.length} điểm viễn trắc hậu hành động: Dịch vụ '${serviceId}' đã phục hồi ổn định.`
+        : `Hậu kiểm thất bại cho '${serviceId}': ${rowViolations.join('; ') || 'Thiếu đủ dữ liệu viễn trắc hợp lệ'}`;
+
+      await HealingActionModel.finalizeRecoveryVerificationOutcome(succRow.id, {
+        verificationType: 'K8S_POST_HEALING_PROBE',
+        verified: rowHealthy,
+        statusBefore: { health: 'DEGRADED' },
+        statusAfter: {
+          health: rowHealthy ? 'HEALTHY' : 'STILL_DEGRADED',
+          verified_by: postFilter.hasTimestamps ? 'POST_ACTION_FILTERED_BATCH' : '12_POINT_TELEMETRY_BATCH',
+          post_action_metrics_sequence: evalSeq,
+          excluded_pre_action_samples: postFilter.excludedPreActionCount,
+          latest_metrics: evalSeq.length > 0 ? evalSeq[evalSeq.length - 1] : null,
+        },
+        details: {
+          status: rowHealthy ? 'VERIFIED_HEALTHY' : 'VERIFICATION_FAILED',
+          sample_count: evalSeq.length,
+          excluded_pre_action_samples: postFilter.excludedPreActionCount,
+          violations: rowViolations,
+          metrics: evalSeq.length > 0 ? evalSeq[evalSeq.length - 1] : null,
+          message: verMsg,
+        },
+        durationMs: observationDurationMs,
+        errorMessage: rowHealthy ? undefined : (rowViolations.join('; ') || 'Post-healing telemetry verification failed'),
+      }).catch(() => {});
+
+      RecoveryVerificationService.broadcastRecoveryVerified({
+        actionId: succRow.id,
+        incidentId: succRow.incident_id || null,
+        serviceId,
+        organizationId: scopedOrgId,
+        clusterId: clusterId || null,
+        verified: rowHealthy,
+        message: verMsg,
+      });
+
+      if (resolveIncidentOnPass && rowHealthy && succRow.incident_id) {
+        await pool.query(
+          `UPDATE healing_actions SET execution_status = 'CANCELLED' WHERE incident_id = $1 AND execution_status = 'PENDING';`,
+          [succRow.incident_id]
+        ).catch(() => {});
+        await pool.query(
+          `UPDATE incidents SET status = 'RESOLVED', resolved_at = COALESCE(resolved_at, NOW()), updated_at = NOW()
+           WHERE id = $1 AND status IN ('OPEN', 'INVESTIGATING');`,
+          [succRow.incident_id]
+        ).catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * Fallback verifier when RCA failed/timed out or minor anomalies skipped RCA in a batch.
+   * Finalizes pending post-action verifications without closing open incidents.
+   */
+  public static async verifyPendingActionsOnFallback(
+    serviceId: string,
+    clusterId?: string | null,
+    providedSequence?: any[],
+    organizationId?: string | null
+  ): Promise<void> {
+    if (!organizationId || !isValidUuid(organizationId)) return;
+    const scopedOrgId = organizationId.trim();
+    return await runWithTenantContext(scopedOrgId, null, async () => {
+      try {
+        const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        const resolvedTarget = await WorkloadModel.resolveK8sTarget(serviceId, clusterId || null);
+        const canonicalTargetName = resolvedTarget.targetName || serviceId;
+        const targetAliasesLower = Array.from(
+          new Set([serviceId.toLowerCase(), canonicalTargetName.toLowerCase()].filter(Boolean))
+        );
+        const validTargetWorkloadId =
+          resolvedTarget.workloadId && uuidRegex.test(resolvedTarget.workloadId)
+            ? resolvedTarget.workloadId
+            : null;
+
+        await this.verifyPendingActionsForBatch({
+          serviceId,
+          clusterId,
+          providedSequence,
+          scopedOrgId,
+          targetAliasesLower,
+          validTargetWorkloadId,
+          canonicalTargetName,
+          minAgeSeconds: 65,
+          resolveIncidentOnPass: false,
+        });
+      } catch (err: any) {
+        console.warn(`[TelemetryPipelineService] Fallback verification warning for ${serviceId}:`, err?.message || err);
+      }
+    });
   }
 
   /**
@@ -409,125 +628,17 @@ export class TelemetryPipelineService {
           ? resolvedTarget.workloadId
           : null;
 
-      // Verify post-action health genuinely from post-completion telemetry batch before recording verification and completing action
-      const unverifiedSuccRes = await pool.query(
-        `SELECT h.id, h.incident_id,
-                act.code AS action_code,
-                h.result AS action_result,
-                COALESCE(
-                  h.completed_at,
-                  NULLIF(h.result->>'agent_completed_at', '')::timestamptz,
-                  h.started_at,
-                  h.created_at
-                ) AS effective_completed_at
-         FROM healing_actions h
-         JOIN environments e ON e.id = h.environment_id
-         LEFT JOIN healing_action_types act ON act.id = h.action_type_id
-         WHERE e.organization_id = $3::uuid
-           AND (
-             (h.execution_status = 'RUNNING' AND COALESCE(h.result->>'agent_status', '') IN ('COMPLETED', 'SUCCEEDED')
-              AND COALESCE((h.result->>'agent_completed_at')::timestamptz, h.started_at, NOW()) <= NOW() - interval '30 seconds')
-             OR (h.execution_status::text IN ('COMPLETED', 'SUCCEEDED') AND h.completed_at IS NOT NULL AND h.completed_at <= NOW() - interval '30 seconds' AND h.completed_at >= NOW() - interval '60 minutes')
-           )
-           AND (
-             LOWER(COALESCE(h.target_name, '')) = ANY($1)
-             OR ($2::text IS NOT NULL AND h.target_id::text = $2)
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM recovery_verifications rv
-             WHERE rv.healing_action_id = h.id
-           );`,
-        [targetAliasesLower, validTargetWorkloadId, scopedOrgId]
-      );
-      const seq = Array.isArray(providedSequence) ? providedSequence : [];
-      const isDbCacheTarget =
-        isDatabaseCacheWorkload(canonicalTargetName) || isDatabaseCacheWorkload(serviceId);
-      const untimedSeqEval = RecoveryVerificationService.evaluateSequenceRecovery(seq, {
-        isDatabaseWorkload: isDbCacheTarget,
-        baselineRestartCount: seq.length > 0 ? Number(seq[0]?.pod_restart_count ?? 0) : 0,
+      await this.verifyPendingActionsForBatch({
+        serviceId,
+        clusterId,
+        providedSequence,
+        scopedOrgId,
+        targetAliasesLower,
+        validTargetWorkloadId,
+        canonicalTargetName,
+        minAgeSeconds: 30,
+        resolveIncidentOnPass: true,
       });
-
-      for (const succRow of unverifiedSuccRes.rows) {
-        const completedAtDate = succRow.effective_completed_at ? new Date(succRow.effective_completed_at) : null;
-        const elapsedMs =
-          completedAtDate && !isNaN(completedAtDate.getTime())
-            ? Math.max(0, Date.now() - completedAtDate.getTime())
-            : 0;
-        const graceSec = RecoveryVerificationService.getActionSettlingCooldownSeconds(
-          succRow.action_code,
-          succRow.action_result
-        );
-        const postFilter = RecoveryVerificationService.filterPostActionSamples(
-          seq,
-          completedAtDate,
-          graceSec
-        );
-
-        let evalSeq = seq;
-        let rowViolations = untimedSeqEval.violations;
-        let rowHealthy = seq.length >= 12 && untimedSeqEval.healthy;
-
-        if (postFilter.hasTimestamps) {
-          if (postFilter.filtered.length < RecoveryVerificationService.MIN_POST_ACTION_SEQUENCE_SAMPLES) {
-            // Current batch still has too few clean samples after rollout/settling grace -> wait for next clean batch
-            continue;
-          }
-          evalSeq = postFilter.filtered;
-          const filteredEval = RecoveryVerificationService.evaluateSequenceRecovery(evalSeq, {
-            isDatabaseWorkload: isDbCacheTarget,
-            baselineRestartCount: evalSeq.length > 0 ? Number(evalSeq[0]?.pod_restart_count ?? 0) : 0,
-          });
-          rowViolations = filteredEval.violations;
-          rowHealthy = filteredEval.healthy;
-
-          // Inside autoResolveIfRecovered (Rule Engine & GRU already cleared current state), never stamp a premature failure before 65s
-          if (!rowHealthy && elapsedMs < 65_000) {
-            continue;
-          }
-        }
-
-        const tsCheck = RecoveryVerificationService.validateTimestampSequence(evalSeq);
-        const observationDurationMs = tsCheck.valid && tsCheck.durationMs > 0
-          ? tsCheck.durationMs
-          : (seq.length >= 12 ? 60000 : Math.max(5000, evalSeq.length * 5000));
-
-        await HealingActionModel.finalizeRecoveryVerificationOutcome(succRow.id, {
-          verificationType: 'K8S_POST_HEALING_PROBE',
-          verified: rowHealthy,
-          statusBefore: { health: 'DEGRADED' },
-          statusAfter: {
-            health: rowHealthy ? 'HEALTHY' : 'STILL_DEGRADED',
-            verified_by: postFilter.hasTimestamps ? 'POST_ACTION_FILTERED_BATCH' : '12_POINT_TELEMETRY_BATCH',
-            post_action_metrics_sequence: evalSeq,
-            excluded_pre_action_samples: postFilter.excludedPreActionCount,
-            latest_metrics: evalSeq.length > 0 ? evalSeq[evalSeq.length - 1] : null,
-          },
-          details: {
-            status: rowHealthy ? 'VERIFIED_HEALTHY' : 'VERIFICATION_FAILED',
-            sample_count: evalSeq.length,
-            excluded_pre_action_samples: postFilter.excludedPreActionCount,
-            violations: rowViolations,
-            metrics: evalSeq.length > 0 ? evalSeq[evalSeq.length - 1] : null,
-            message: rowHealthy
-              ? `Hậu kiểm thành công sau chu kỳ ${evalSeq.length} điểm viễn trắc hậu hành động: Dịch vụ '${serviceId}' đã phục hồi ổn định.`
-              : `Hậu kiểm thất bại cho '${serviceId}': ${rowViolations.join('; ') || 'Thiếu đủ dữ liệu viễn trắc hợp lệ'}`,
-          },
-          durationMs: observationDurationMs,
-          errorMessage: rowHealthy ? undefined : (rowViolations.join('; ') || 'Post-healing telemetry verification failed'),
-        }).catch(() => {});
-
-        if (rowHealthy && succRow.incident_id) {
-          await pool.query(
-            `UPDATE healing_actions SET execution_status = 'CANCELLED' WHERE incident_id = $1 AND execution_status = 'PENDING';`,
-            [succRow.incident_id]
-          ).catch(() => {});
-          await pool.query(
-            `UPDATE incidents SET status = 'RESOLVED', resolved_at = COALESCE(resolved_at, NOW()), updated_at = NOW()
-             WHERE id = $1 AND status IN ('OPEN', 'INVESTIGATING');`,
-            [succRow.incident_id]
-          ).catch(() => {});
-        }
-      }
 
       // 1b. Historical integrity: Past failed verifications are preserved.
 
@@ -811,7 +922,10 @@ export class TelemetryPipelineService {
                  )
                  AND COALESCE(NULLIF(h.result->>'agent_completed_at', '')::timestamptz, h.started_at, h.created_at) < NOW() - interval '45 seconds'
                )
-               AND COALESCE(NULLIF(h.result->>'agent_completed_at', '')::timestamptz, h.completed_at) >= NOW() - ($3 || ' seconds')::interval
+               AND GREATEST(
+                 COALESCE(NULLIF(h.result->>'agent_completed_at', '')::timestamptz, h.completed_at, h.created_at),
+                 COALESCE(h.completed_at, NULLIF(h.result->>'agent_completed_at', '')::timestamptz, h.created_at)
+               ) >= NOW() - ($3 || ' seconds')::interval
              )
            )
          ORDER BY h.created_at DESC 

@@ -561,7 +561,8 @@ export class AiService {
         // strictly past action completion + rollout settling grace before judging recovery,
         // avoiding false VERIFICATION_FAILED verdicts from pre-action or mid-rollout metrics.
         const unverifiedActRes = await pool.query(
-          `SELECT h.id, h.execution_status, act.code AS action_code, h.target_name, h.result AS action_result,
+          `SELECT h.id, h.incident_id, h.execution_status, act.code AS action_code, h.target_name, h.result AS action_result,
+                  env.organization_id AS org_id, inc.cluster_id AS inc_cluster_id,
                   COALESCE(
                     h.completed_at,
                     NULLIF(h.result->>'agent_completed_at', '')::timestamptz,
@@ -570,6 +571,8 @@ export class AiService {
                   ) AS effective_completed_at
            FROM healing_actions h
            LEFT JOIN healing_action_types act ON act.id = h.action_type_id
+           LEFT JOIN environments env ON env.id = h.environment_id
+           LEFT JOIN incidents inc ON inc.id = h.incident_id
            WHERE (
                (
                  h.execution_status = 'RUNNING'
@@ -630,10 +633,15 @@ export class AiService {
           );
 
           // If this batch carries timestamps, require enough clean post-settling samples (>= 6)
-          // before judging the action, unless the failsafe ceiling (180s) is reached.
+          // before judging the action; after 120s allow >= 3 samples so verification does not stall past 2 rounds,
+          // with a hard 180s failsafe ceiling.
+          const minRequiredSamples =
+            actualDurationMs >= 120_000
+              ? 3
+              : RecoveryVerificationService.MIN_POST_ACTION_SEQUENCE_SAMPLES;
           if (
             postFilter.hasTimestamps &&
-            postFilter.filtered.length < RecoveryVerificationService.MIN_POST_ACTION_SEQUENCE_SAMPLES &&
+            postFilter.filtered.length < minRequiredSamples &&
             actualDurationMs < 180_000
           ) {
             continue;
@@ -694,6 +702,15 @@ export class AiService {
                 ? `✅ [PostActionVerification] Action ${unv.id} (${unv.action_code}) on '${input.service_id}' PASSED post-action verification.`
                 : `⚠️ [PostActionVerification] Action ${unv.id} (${unv.action_code}) on '${input.service_id}' FAILED post-action verification. Escalating in Re-RCA...`
             );
+            RecoveryVerificationService.broadcastRecoveryVerified({
+              actionId: unv.id,
+              incidentId: unv.incident_id || null,
+              serviceId: input.service_id,
+              organizationId: unv.org_id || null,
+              clusterId: input.cluster_id || unv.inc_cluster_id || null,
+              verified: isHealthy,
+              message: verMsg,
+            });
           } else if (isHealthy) {
             const passMsg = `Hậu kiểm thành công (Post-Action Verification Passed): Dịch vụ ${input.service_id} đã ổn định hoàn toàn (${telemetrySnapshot}).`;
             await pool.query(
@@ -725,6 +742,15 @@ export class AiService {
               [unv.id]
             ).catch(() => {});
             console.log(`✅ [PostActionVerification] Action ${unv.id} (${unv.action_code}) on '${input.service_id}' PASSED post-action verification.`);
+            RecoveryVerificationService.broadcastRecoveryVerified({
+              actionId: unv.id,
+              incidentId: unv.incident_id || null,
+              serviceId: input.service_id,
+              organizationId: unv.org_id || null,
+              clusterId: input.cluster_id || unv.inc_cluster_id || null,
+              verified: true,
+              message: passMsg,
+            });
           } else {
             const reasonStr = `vẫn còn bất thường (${metricParts.join(', ')}; ${telemetrySnapshot})`;
             const failMsg = `Hậu kiểm thất bại (Post-Action Verification Failed): Sau khi chạy ${unv.action_code || 'lệnh K8s'}, dịch vụ ${input.service_id} ${reasonStr}.`;
@@ -758,6 +784,15 @@ export class AiService {
               [unv.id, failMsg]
             ).catch(() => {});
             console.log(`⚠️ [PostActionVerification] Action ${unv.id} (${unv.action_code}) on '${input.service_id}' FAILED post-action verification. Escalating in Re-RCA...`);
+            RecoveryVerificationService.broadcastRecoveryVerified({
+              actionId: unv.id,
+              incidentId: unv.incident_id || null,
+              serviceId: input.service_id,
+              organizationId: unv.org_id || null,
+              clusterId: input.cluster_id || unv.inc_cluster_id || null,
+              verified: false,
+              message: failMsg,
+            });
           }
         }
 

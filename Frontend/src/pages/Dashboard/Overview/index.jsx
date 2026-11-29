@@ -848,9 +848,16 @@ export const OverviewPage = () => {
 
           // F. Cập nhật hành động tự phục hồi & hậu kiểm tự đóng sự cố
           if (
-            ['incident_resolved', 'healing_action', 'healing_action_update', 'action_completed', 'recovery_verified'].includes(
-              payload.type
-            )
+            [
+              'incident_resolved',
+              'healing_action',
+              'healing_action_update',
+              'healing_action_triggered',
+              'healing_action_verifying',
+              'healing_action_completed',
+              'action_completed',
+              'recovery_verified',
+            ].includes(payload.type)
           ) {
             fetchData(true);
           }
