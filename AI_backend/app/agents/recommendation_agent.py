@@ -203,7 +203,12 @@ class RecommendationAgent:
             action = "REPLACE_POD" if kubernetes.restart_count >= 3 else "RESTART_POD"
             reason = "Pod bị ảnh hưởng đang ở trạng thái không khỏe mạnh hoặc liên tục khởi động lại"
         elif cause in {"traffic_overload", "cpu_saturation", "insufficient_replicas", "service_degradation"}:
-            base_rep = desired_rep if (desired_rep is not None and desired_rep >= 1) else 1
+            if desired_rep is not None and desired_rep >= 1:
+                base_rep = desired_rep
+            elif metrics and (getattr(metrics, "replica_count", None) or 0) >= 1:
+                base_rep = int(metrics.replica_count)
+            else:
+                base_rep = len(kubernetes.all_pods or []) or 1
             # Two-Tier Capacity Assessment: Check if sibling pods have headroom or cluster nodes have capacity
             target_pods = [
                 p for p in (kubernetes.all_pods or [])
@@ -324,25 +329,48 @@ class RecommendationAgent:
 
         explicit_cb_early = bool(action_history and action_history.circuit_breaker_tripped)
         prev_cause_norm = (previous_rca_root_cause or "").lower().strip()
-        escalatable_causes = {
+        explicit_pod_fault_causes = {
             "unstable_pod",
             "memory_exhaustion",
             "application_failure",
-            "service_degradation",
+            "deployment_failure",
+        }
+        load_escalation_causes = {
             "cpu_saturation",
             "traffic_overload",
             "insufficient_replicas",
+            "service_degradation",
         }
-        
-        # Check if there is valid evidence indicating the fault is specifically tied to the pod
-        has_pod_failure_evidence = (
-            cause in escalatable_causes
-            or prev_cause_norm in escalatable_causes
-            or (kubernetes and (getattr(kubernetes, "restart_count", 0) >= 2 or getattr(kubernetes, "pod_status", "") in {"CrashLoopBackOff", "Error"}))
+        has_observed_unhealthy_pod = bool(
+            (kubernetes_analysis and kubernetes_analysis.target_pod_name)
+            or (kubernetes and (getattr(kubernetes, "restart_count", 0) > 0 or getattr(kubernetes, "pod_status", "") in {"CrashLoopBackOff", "Error"}))
+            or (metrics is not None and metrics.http_5xx_rate >= 5.0)
             or any(
                 "crash" in str(e).lower() or "backoff" in str(e).lower() or "oom" in str(e).lower()
                 for e in (getattr(conclusion, "evidence", None) or getattr(conclusion, "evidence_for", None) or [])
             )
+            or any(
+                str(getattr(p, "status", "Running") or "Running").strip().lower() != "running"
+                or getattr(p, "ready", True) is False
+                or (getattr(p, "restart_count", 0) or 0) > 0
+                or (
+                    getattr(p, "termination", None) is not None
+                    and getattr(p.termination, "last_exit_code", None) not in (None, 0)
+                )
+                for p in (getattr(kubernetes, "all_pods", None) or [])
+            )
+        )
+
+        # Check if there is valid evidence indicating the fault is specifically tied to an unhealthy pod
+        has_pod_failure_evidence = (
+            cause in explicit_pod_fault_causes
+            or prev_cause_norm in explicit_pod_fault_causes
+            or has_observed_unhealthy_pod
+        )
+        all_pods_verified_healthy = bool(
+            getattr(kubernetes, "all_pods", None)
+            and not has_observed_unhealthy_pod
+            and (cause in load_escalation_causes or prev_cause_norm in load_escalation_causes)
         )
 
         if (
@@ -359,6 +387,12 @@ class RecommendationAgent:
                 reason = (
                     f"Hành động {previous_action or 'RESTART_POD'} ở Cấp 1 có kết quả hậu kiểm là {previous_action_result or 'FAILED'}; "
                     "hệ thống đã phân tích RCA lại trên dữ liệu mới và xác nhận bằng chứng lỗi thuộc Pod; leo thang lên Cấp 2: REPLACE_POD (tạo container mới tinh)"
+                )
+            elif all_pods_verified_healthy:
+                action = "NO_ACTION"
+                reason = (
+                    "Đã kiểm tra toàn bộ Pod hiện tại đều Running/Ready (0 restart, HTTP 5xx < 5%) — "
+                    "không phát hiện Pod hư để thay thế (REPLACE_POD). Ngắt mạch an toàn (NO_ACTION) để tránh xóa nhầm Pod đang phục vụ tải."
                 )
             elif cause == "unknown" or getattr(conclusion, "evidence_status", None) == "INSUFFICIENT_EVIDENCE" or getattr(getattr(conclusion, "result", None), "evidence_status", None) == "INSUFFICIENT_EVIDENCE":
                 action = "NO_ACTION"

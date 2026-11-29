@@ -761,6 +761,8 @@ class AgentService:
                 elif action_type in ["REPLACE_POD", "REPLACE POD"]:
                     # Targeted Pod replacement: Delete problematic pod so controller creates a fresh new one
                     deleted_pod = None
+                    refused_all_healthy = False
+                    checked_pod_names: list[str] = []
                     if self.core_v1:
                         try:
                             t0 = time.perf_counter()
@@ -812,17 +814,35 @@ class AgentService:
                             
                             if candidate_pods:
                                 candidate_pods.sort(key=lambda x: x[0], reverse=True)
-                                target_pod_to_delete = candidate_pods[0][1]
-                                t_del = time.perf_counter()
-                                self.core_v1.delete_namespaced_pod(name=target_pod_to_delete, namespace=namespace)
-                                record_k8s_api_call("pods", "delete", "success", time.perf_counter() - t_del)
-                                deleted_pod = target_pod_to_delete
+                                checked_pod_names = [name for _, name in candidate_pods]
+                                best_score, target_pod_to_delete = candidate_pods[0]
+                                if best_score <= 0:
+                                    refused_all_healthy = True
+                                    logger.warning(
+                                        "⚠️ [REPLACE_POD Guard] Refusing blind deletion on %s/%s: all %d pods are Running/Ready with 0 restarts.",
+                                        namespace,
+                                        target_name,
+                                        len(candidate_pods),
+                                    )
+                                else:
+                                    t_del = time.perf_counter()
+                                    self.core_v1.delete_namespaced_pod(name=target_pod_to_delete, namespace=namespace)
+                                    record_k8s_api_call("pods", "delete", "success", time.perf_counter() - t_del)
+                                    deleted_pod = target_pod_to_delete
                         except Exception as p_err:
                             err_code = str(getattr(p_err, "status", "exception"))
                             record_k8s_api_call("pods", "delete", "error", 0.01, err_code)
                             logger.warning("Pod deletion attempt failed (%s), falling back to rollout restart", p_err)
 
-                    if deleted_pod:
+                    if refused_all_healthy:
+                        status = "FAILED"
+                        details["strategy"] = "aborted_all_pods_healthy"
+                        details["checked_pods"] = checked_pod_names
+                        msg_str = (
+                            f"Từ chối xóa/thay thế Pod: tất cả {len(checked_pod_names)} Pod của '{target_name}' "
+                            f"trong '{namespace}' đều đang Running/Ready với 0 restart (không phát hiện Pod lỗi)."
+                        )
+                    elif deleted_pod:
                         details["strategy"] = "targeted_pod_replacement"
                         details["replaced_pod"] = deleted_pod
                         msg_str = f"Specific unhealthy pod '{deleted_pod}' terminated and successfully replaced by ReplicaSet in '{namespace}'"
@@ -1255,7 +1275,7 @@ class AgentService:
                     "ADJUST_RESOURCE_LIMITS",
                     "ADJUST RESOURCE LIMITS",
                 }
-                if self.apps_v1 and action_type in rollout_wait_actions and not is_bare_pod:
+                if status == "COMPLETED" and self.apps_v1 and action_type in rollout_wait_actions and not is_bare_pod:
                     expected_rep = details.get("replicas") if isinstance(details.get("replicas"), int) else None
                     rollout_meta = _wait_for_workload_rollout(expected_replicas=expected_rep)
                     details.update(rollout_meta)

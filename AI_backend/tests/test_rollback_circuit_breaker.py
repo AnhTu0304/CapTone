@@ -175,3 +175,81 @@ def test_openai_guard_accepts_kubernetes_deployment_fallback_and_keeps_untried_r
         RecommendationResult(action="NO_ACTION", reason="No deployment evidence", priority="LOW"),
     )
     assert enforced_missing.recommendation.action == "NO_ACTION"
+
+
+def test_openai_guard_preserves_staircase_scale_out_and_blocks_blind_healthy_restart():
+    payload = RCARequest(
+        service_id="ecommerce-store-app",
+        namespace="test-lab",
+        workload_type="Deployment",
+        metrics=MetricPoint(
+            cpu=61.0,
+            ram=35.0,
+            disk=12.0,
+            latency=387.0,
+            request_rate=150.0,
+            http_5xx_rate=0.0,
+            pod_restart_count=0,
+            replica_count=4,
+        ),
+        kubernetes=KubernetesData(
+            workload_name="ecommerce-store-app",
+            workload_type="Deployment",
+            pod_status="Running",
+            desired_replicas=4,
+            available_replicas=4,
+            restart_count=0,
+        ),
+        previous_action="SCALE_REPLICAS",
+        previous_action_result="FAILED",
+        previous_action_result_source="POST_ACTION_VERIFICATION",
+        action_history=ActionHistoryContext(
+            consecutive_failures=1,
+            circuit_breaker_tripped=False,
+            blocked_actions=[],
+        ),
+    )
+
+    llm_premature_restart = LLMRCAResult(
+        root_cause=RootCauseResult(cause="CPU saturation", confidence=0.85, severity="HIGH"),
+        evidence=["CPU 61%", "Latency 387ms across 4 pods"],
+        recommendation=RecommendationResult(
+            action="RESTART_POD",
+            reason="SCALE_REPLICAS failed so try RESTART_POD",
+            priority="HIGH",
+        ),
+        explanation="Traffic load stays high",
+        historical_context_used=False,
+        similar_incident_ids=[],
+    )
+    fallback_scale_5 = RecommendationResult(
+        action="SCALE_REPLICAS",
+        reason="Tiếp tục mở rộng bậc thang lên 5 replicas",
+        priority="HIGH",
+        action_parameters={"target_replicas": 5},
+    )
+
+    enforced_scale = OpenAIRCAService._enforce_action_evidence(
+        llm_premature_restart,
+        payload,
+        fallback_scale_5,
+    )
+    assert enforced_scale.recommendation.action == "SCALE_REPLICAS"
+    assert enforced_scale.recommendation.action_parameters.target_replicas == 5
+
+    # And when fallback says NO_ACTION with all pods healthy, OpenAI must not force REPLACE_POD/RESTART_POD
+    llm_blind_replace = llm_premature_restart.model_copy(
+        update={
+            "recommendation": RecommendationResult(
+                action="REPLACE_POD",
+                reason="Try replacing pod",
+                priority="HIGH",
+            )
+        }
+    )
+    enforced_safe = OpenAIRCAService._enforce_action_evidence(
+        llm_blind_replace,
+        payload.model_copy(update={"previous_action": "RESTART_POD"}),
+        RecommendationResult(action="NO_ACTION", reason="Tất cả Pod đều khỏe", priority="HIGH"),
+    )
+    assert enforced_safe.recommendation.action == "NO_ACTION"

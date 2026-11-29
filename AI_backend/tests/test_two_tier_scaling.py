@@ -478,3 +478,74 @@ def test_recommendation_agent_burst_scales_plus_two_under_severe_surge():
     )
     assert rec_moderate.action == "SCALE_REPLICAS"
     assert rec_moderate.action_parameters.target_replicas == 3
+
+
+def test_recommendation_agent_scales_to_5_with_missing_pod_latency_and_blocks_healthy_replace_pod():
+    """Verify 4->5 scaling keeps going despite 1 pod missing latency_ms, and RESTART_POD failure under pure load does not blindly REPLACE_POD healthy pods."""
+    from app.agents.historical_incident_agent import HistoricalContext
+    from app.schemas.metrics import MetricPoint
+    from app.schemas.rca import ActionHistoryContext, ActionHistoryItem
+
+    agent = RecommendationAgent()
+    k8s_4pods = KubernetesData(
+        namespace="test-lab",
+        workload_name="ecommerce-store-app",
+        workload_type="Deployment",
+        desired_replicas=4,
+        available_replicas=4,
+        pod_status="Running",
+        restart_count=0,
+        all_pods=[
+            PodInfo(pod_name="eco-1", status="Running", ready=True, cpu_usage_pct=70.0, latency_ms=387.0, request_rate=40.0),
+            PodInfo(pod_name="eco-2", status="Running", ready=True, cpu_usage_pct=65.0, latency_ms=387.0, request_rate=40.0),
+            PodInfo(pod_name="eco-3", status="Running", ready=True, cpu_usage_pct=62.0, latency_ms=387.0, request_rate=40.0),
+            PodInfo(pod_name="eco-4", status="Running", ready=True, cpu_usage_pct=46.0, latency_ms=None, request_rate=30.0),
+        ],
+        nodes=[
+            NodeInfo(node_name="minikube-m02", status="Ready", conditions=NodeConditions(Ready=True), free_memory_bytes=6 * 1024 * 1024 * 1024),
+        ],
+    )
+    rca_cpu = RCAConclusion(
+        result=RootCauseResult(cause="CPU saturation", confidence=0.85, severity="HIGH", evidence_status="PROBABLE"),
+        evidence=["CPU 61%", "Latency 387ms across 4 pods"],
+        cause_code="cpu_saturation",
+        explanation="Load remains elevated at 4 pods",
+    )
+
+    # 1. After 1 failed SCALE_REPLICAS -> continues scaling 4 -> 5 instead of jumping to RESTART_POD
+    hist_one_scale = ActionHistoryContext(
+        consecutive_failures=1,
+        circuit_breaker_tripped=False,
+        blocked_actions=[],
+        history=[ActionHistoryItem(action="SCALE_REPLICAS", result="FAILED", executed_at="2026-11-30T01:14:40Z")],
+    )
+    rec_scale_5 = agent.recommend(
+        conclusion=rca_cpu,
+        kubernetes=k8s_4pods,
+        historical=HistoricalContext(),
+        previous_action="SCALE_REPLICAS",
+        previous_action_result="FAILED",
+        action_history=hist_one_scale,
+        metrics=MetricPoint(cpu=61.0, ram=35.0, disk=12.0, latency=387.0, request_rate=150.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=4),
+    )
+    assert rec_scale_5.action == "SCALE_REPLICAS"
+    assert rec_scale_5.action_parameters.target_replicas == 5
+
+    # 2. If RESTART_POD failed earlier under pure load while ALL 4 pods are Running/Ready/0 restarts -> NO_ACTION instead of blind REPLACE_POD
+    hist_restart_failed = ActionHistoryContext(
+        consecutive_failures=2,
+        circuit_breaker_tripped=False,
+        blocked_actions=["SCALE_REPLICAS", "RESTART_POD"],
+        history=[ActionHistoryItem(action="RESTART_POD", result="FAILED")],
+    )
+    rec_no_replace = agent.recommend(
+        conclusion=rca_cpu,
+        kubernetes=k8s_4pods,
+        historical=HistoricalContext(),
+        previous_action="RESTART_POD",
+        previous_action_result="FAILED",
+        action_history=hist_restart_failed,
+        metrics=MetricPoint(cpu=61.0, ram=35.0, disk=12.0, latency=387.0, request_rate=150.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=4),
+    )
+    assert rec_no_replace.action == "NO_ACTION"
+    assert "Running/Ready" in rec_no_replace.reason

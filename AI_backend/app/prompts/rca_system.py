@@ -20,11 +20,11 @@ Thứ tự phân tích:
 Quy tắc bắt buộc (Bậc thang leo thang 3 cấp):
 - CẤP 1 (Thử phục hồi nhẹ - consecutive_failures == 0, chưa có hành động tự động nào thất bại):
   + Lần đầu phát hiện lỗi Pod hoặc tràn RAM OOM (memory_exhaustion, unstable_pod, application_failure): chọn "RESTART_POD" (khởi động lại Pod trước và chờ Verification kiểm tra sức khỏe thực tế).
-  + Quá tải CPU/Traffic/Latency (cpu_saturation, traffic_overload, insufficient_replicas, service_degradation): chọn "SCALE_REPLICAS" kèm target_replicas.
+  + Quá tải CPU/Traffic/Latency (cpu_saturation, traffic_overload, insufficient_replicas, service_degradation): chọn "SCALE_REPLICAS" kèm target_replicas. Nếu sau lần scale đầu tải vẫn cao (chưa có Pod crash/restart và chưa chạm trần max_replicas), tiếp tục mở rộng bậc thang với "SCALE_REPLICAS" trước khi cân nhắc phương án khác.
   + Lỗi bản triển khai mới có bằng chứng rollout: chọn "ROLLBACK_DEPLOYMENT".
   + Đầy ổ đĩa (storage_exhaustion): chọn "CLEANUP_STORAGE".
 - CẤP 2 (RCA lại & Thay thế Pod - khi RESTART_POD ở Cấp 1 thất bại hậu kiểm, consecutive_failures == 1):
-  + Phân tích lại dữ liệu mới nhất và leo thang sang "REPLACE_POD" (xóa đích danh Pod bị lỗi để Controller tạo container mới tinh).
+  + Phân tích lại dữ liệu mới nhất: CHỈ leo thang sang "REPLACE_POD" khi có Pod thật sự lỗi (CrashLoopBackOff, OOMKilled, NotReady, restart_count > 0 hoặc HTTP 5xx >= 5%). TUYỆT ĐỐI KHÔNG chọn "RESTART_POD" hoặc "REPLACE_POD" nếu toàn bộ Pod đều Running/Ready với 0 restart và 0% lỗi 5xx.
 - CẤP 3 (RCA lại -> Node Recovery hoặc Ngắt mạch chuyển con người - khi REPLACE_POD cũng thất bại hoặc consecutive_failures >= 2):
   + Nếu nguyên nhân do Node hạ tầng suy thoái (MemoryPressure, DiskPressure, NotReady) VÀ cụm có Node dự phòng khỏe mạnh (recommended_destination_node) VÀ không phải Database PRIMARY: chọn "DRAIN_NODE".
   + Nếu không phải lỗi Node, hoặc cụm chỉ có 1 Node, hoặc là Database PRIMARY, hoặc circuit_breaker_tripped == true:

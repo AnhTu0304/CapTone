@@ -87,7 +87,7 @@ class PodCapacityAnalyzer:
         self.high_request_rate_threshold = high_request_rate_threshold
         self.throttled_threshold_pct = throttled_threshold_pct
 
-    def analyze(self, pods: list[PodInfo]) -> PodCapacityAssessment:
+    def analyze(self, pods: list[PodInfo], service_latency_ms: float | None = None) -> PodCapacityAssessment:
         ready_pods = [
             p for p in pods
             if str(getattr(p, "status", "") or "").lower() == "running"
@@ -120,6 +120,7 @@ class PodCapacityAnalyzer:
             cpu = float(p.cpu_usage_pct if p.cpu_usage_pct is not None else 0.0)
             ram = float(p.ram_usage_pct if p.ram_usage_pct is not None else 0.0)
             lat = getattr(p, "latency_ms", None)
+            effective_lat = lat if lat is not None else service_latency_ms
             req_rate = getattr(p, "request_rate", None)
             throttled = getattr(p, "cpu_throttled_pct", None)
             cpu_values.append(cpu)
@@ -133,7 +134,7 @@ class PodCapacityAnalyzer:
             # it is not suffering from service bottleneck overload.
             is_high_cpu = cpu >= self.safe_cpu_threshold
             has_explicit_good_health = (
-                lat is not None and lat < self.normal_latency_threshold_ms
+                effective_lat is not None and effective_lat < self.normal_latency_threshold_ms
                 and (throttled is None or throttled < 5.0)
                 and (req_rate is None or req_rate < 10.0)
             )
@@ -141,9 +142,9 @@ class PodCapacityAnalyzer:
             is_overloaded = (
                 is_high_cpu
                 or (req_rate is not None and req_rate >= self.high_request_rate_threshold)
-                or (lat is not None and lat >= self.safe_latency_threshold_ms)
+                or (effective_lat is not None and effective_lat >= self.safe_latency_threshold_ms)
             ) and not has_explicit_good_health
-            is_idle = cpu < self.idle_cpu_threshold and (lat is None or lat < self.normal_latency_threshold_ms) and (req_rate is None or req_rate < self.high_request_rate_threshold)
+            is_idle = cpu < self.idle_cpu_threshold and (effective_lat is None or effective_lat < self.normal_latency_threshold_ms) and (req_rate is None or req_rate < self.high_request_rate_threshold)
 
             if is_overloaded:
                 overloaded_pods.append(p)
@@ -353,7 +354,8 @@ class TwoTierScalingEngine:
         requested_memory_bytes: int | None = None,
         service_metrics: Any | None = None,
     ) -> TwoTierScalingResult:
-        pod_assessment = self.pod_analyzer.analyze(pods)
+        svc_lat_arg = float(getattr(service_metrics, "latency", 0.0) or 0.0) if service_metrics and getattr(service_metrics, "latency", None) is not None else None
+        pod_assessment = self.pod_analyzer.analyze(pods, service_latency_ms=svc_lat_arg)
         node_assessment = self.node_validator.validate(
             nodes,
             requested_cpu_milli=requested_cpu_milli,

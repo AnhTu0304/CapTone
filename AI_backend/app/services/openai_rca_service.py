@@ -182,7 +182,47 @@ class OpenAIRCAService:
             and prev_act_norm != "ROLLBACK_DEPLOYMENT"
         )
 
-        # Bậc thang Cấp 2: Nếu RESTART_POD thất bại -> Leo thang lên REPLACE_POD
+        k = payload.kubernetes
+        has_unhealthy_pod_signal = False
+        if k is not None:
+            if (k.restart_count or 0) > 0:
+                has_unhealthy_pod_signal = True
+            elif k.pod_status and k.pod_status.strip().lower() != "running":
+                has_unhealthy_pod_signal = True
+            else:
+                for p in (k.all_pods or []):
+                    if (
+                        str(getattr(p, "status", "Running") or "Running").strip().lower() != "running"
+                        or getattr(p, "ready", True) is False
+                        or (getattr(p, "restart_count", 0) or 0) > 0
+                        or (
+                            getattr(p, "termination", None) is not None
+                            and getattr(p.termination, "last_exit_code", None) not in (None, 0)
+                        )
+                    ):
+                        has_unhealthy_pod_signal = True
+                        break
+                if not has_unhealthy_pod_signal:
+                    ev_text = " ".join(str(e) for e in (k.events or [])).lower()
+                    if any(
+                        tok in ev_text
+                        for tok in (
+                            "crashloopbackoff",
+                            "oomkilled",
+                            "readiness probe failed",
+                            "liveness probe failed",
+                            "imagepullbackoff",
+                        )
+                    ):
+                        has_unhealthy_pod_signal = True
+        if not has_unhealthy_pod_signal and payload.metrics and (payload.metrics.http_5xx_rate or 0.0) >= 5.0:
+            has_unhealthy_pod_signal = True
+        if not has_unhealthy_pod_signal:
+            log_text = " ".join(str(line) for line in (payload.logs or [])).lower()
+            if any(tok in log_text for tok in ("oomkilled", "out of memory", "fatal crash", "panic:")):
+                has_unhealthy_pod_signal = True
+
+        # Bậc thang Cấp 2: Nếu RESTART_POD thất bại -> Leo thang lên REPLACE_POD (chỉ khi có Pod/crash thật)
         if (
             not is_untried_rollback
             and (
@@ -195,7 +235,10 @@ class OpenAIRCAService:
             if fallback_recommendation is not None and fallback_recommendation.action == "REPLACE_POD":
                 result.recommendation.action = "REPLACE_POD"
                 result.recommendation.reason = fallback_recommendation.reason
-            elif result.recommendation.action in {"RESTART_POD", "RESTART_DEPLOYMENT", "SCALE_REPLICAS", "NO_ACTION"} and result.root_cause.cause != "UNKNOWN":
+            elif fallback_recommendation is not None and fallback_recommendation.action == "NO_ACTION" and not has_unhealthy_pod_signal:
+                result.recommendation.action = "NO_ACTION"
+                result.recommendation.reason = fallback_recommendation.reason
+            elif result.recommendation.action in {"RESTART_POD", "RESTART_DEPLOYMENT", "SCALE_REPLICAS", "NO_ACTION"} and result.root_cause.cause != "UNKNOWN" and has_unhealthy_pod_signal:
                 result.recommendation.action = "REPLACE_POD"
                 result.recommendation.reason = (
                     f"Hành động {payload.previous_action or 'RESTART_POD'} ở bước trước có kết quả hậu kiểm là {payload.previous_action_result or 'FAILED'}; "
@@ -246,6 +289,23 @@ class OpenAIRCAService:
             result.recommendation.reason = fallback_recommendation.reason
             result.recommendation.priority = "HIGH"
             action = fallback_recommendation.action
+        elif (
+            fallback_recommendation is not None
+            and fallback_recommendation.action == "SCALE_REPLICAS"
+            and "SCALE_REPLICAS" not in blocked_set
+            and not (payload.action_history and payload.action_history.circuit_breaker_tripped)
+            and action in {"RESTART_POD", "RESTART_DEPLOYMENT", "REPLACE_POD", "NO_ACTION"}
+        ):
+            result.recommendation = fallback_recommendation.model_copy(deep=True)
+            action = fallback_recommendation.action
+        elif (
+            fallback_recommendation is not None
+            and fallback_recommendation.action == "NO_ACTION"
+            and action in {"RESTART_POD", "REPLACE_POD", "RESTART_DEPLOYMENT"}
+            and not has_unhealthy_pod_signal
+        ):
+            result.recommendation = fallback_recommendation.model_copy(deep=True)
+            action = fallback_recommendation.action
         if action == "ROLLBACK_DEPLOYMENT" and not has_deployment_evidence:
             result.recommendation = RecommendationResult(
                 action="NO_ACTION",
@@ -278,9 +338,16 @@ class OpenAIRCAService:
                     priority="LOW",
                 )
         action = result.recommendation.action
+        is_approved_staircase_scale = bool(
+            action == "SCALE_REPLICAS"
+            and fallback_recommendation is not None
+            and fallback_recommendation.action == "SCALE_REPLICAS"
+            and "SCALE_REPLICAS" not in blocked_set
+        )
         if (
             payload.previous_action_result in {"FAILED", "PARTIAL"}
             and action == payload.previous_action
+            and not is_approved_staircase_scale
         ):
             result_cause = normalize_cause(result.root_cause.cause)
             successful_retry = any(

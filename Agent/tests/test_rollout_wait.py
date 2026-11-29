@@ -161,3 +161,95 @@ async def test_rollback_wait_times_out_safely_without_raising(monkeypatch):
     assert captured["data"]["status"] == "COMPLETED"
     assert captured["data"]["details"]["rollout_waited"] is True
     assert captured["data"]["details"]["rollout_settled"] is False
+
+
+def _make_k8s_pod(name: str, ready: bool = True, restarts: int = 0, phase: str = "Running"):
+    return types.SimpleNamespace(
+        metadata=types.SimpleNamespace(name=name, labels={"app": "ecommerce-store-app"}),
+        status=types.SimpleNamespace(
+            phase=phase,
+            container_statuses=[
+                types.SimpleNamespace(ready=ready, restart_count=restarts, state=types.SimpleNamespace(waiting=None))
+            ],
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_replace_pod_refuses_blind_deletion_when_all_pods_healthy(monkeypatch):
+    agent = _make_agent()
+    monkeypatch.setattr(agent_main.time, "sleep", lambda _sec: None)
+
+    agent.core_v1.list_namespaced_pod.return_value = types.SimpleNamespace(
+        items=[
+            _make_k8s_pod("ecommerce-store-app-65d77db4f4-aaa11", ready=True, restarts=0),
+            _make_k8s_pod("ecommerce-store-app-65d77db4f4-bbb22", ready=True, restarts=0),
+        ]
+    )
+
+    captured = {}
+
+    async def capture_send(msg):
+        if isinstance(msg, ActionResultMessage):
+            captured["data"] = msg.data.model_dump()
+
+    agent.ws_client.send = AsyncMock(side_effect=capture_send)
+
+    payload = ExecuteActionPayload(
+        type="execute_action",
+        data=ExecuteActionData(
+            action_id="act-replace-healthy-guard",
+            action_type="REPLACE_POD",
+            target_name="ecommerce-store-app",
+            namespace="test-lab",
+            params={"pod_name": "7a0f5383-1fd5-47a3-bc71-14cb5529472e"},
+        ),
+    )
+    await agent._handle_incoming_ws_message(payload)
+
+    agent.core_v1.delete_namespaced_pod.assert_not_called()
+    assert captured["data"]["status"] == "FAILED"
+    assert captured["data"]["details"]["strategy"] == "aborted_all_pods_healthy"
+
+
+@pytest.mark.asyncio
+async def test_replace_pod_deletes_unhealthy_pod_when_fault_present(monkeypatch):
+    agent = _make_agent()
+    monkeypatch.setattr(agent_main.time, "sleep", lambda _sec: None)
+
+    agent.core_v1.list_namespaced_pod.return_value = types.SimpleNamespace(
+        items=[
+            _make_k8s_pod("ecommerce-store-app-65d77db4f4-healthy", ready=True, restarts=0),
+            _make_k8s_pod("ecommerce-store-app-65d77db4f4-broken1", ready=False, restarts=3),
+        ]
+    )
+    agent.apps_v1.read_namespaced_deployment.return_value = _make_deployment_state(
+        "ecommerce-store-app", "test-lab", 7, 7, 2, 2, 2, 2, 2
+    )
+
+    captured = {}
+
+    async def capture_send(msg):
+        if isinstance(msg, ActionResultMessage):
+            captured["data"] = msg.data.model_dump()
+
+    agent.ws_client.send = AsyncMock(side_effect=capture_send)
+
+    payload = ExecuteActionPayload(
+        type="execute_action",
+        data=ExecuteActionData(
+            action_id="act-replace-broken-1",
+            action_type="REPLACE_POD",
+            target_name="ecommerce-store-app",
+            namespace="test-lab",
+            params={},
+        ),
+    )
+    await agent._handle_incoming_ws_message(payload)
+
+    agent.core_v1.delete_namespaced_pod.assert_called_once_with(
+        name="ecommerce-store-app-65d77db4f4-broken1",
+        namespace="test-lab",
+    )
+    assert captured["data"]["status"] == "COMPLETED"
+    assert captured["data"]["details"]["replaced_pod"] == "ecommerce-store-app-65d77db4f4-broken1"
