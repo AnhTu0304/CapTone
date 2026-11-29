@@ -397,17 +397,25 @@ class CauseEvaluator:
         # ----------------------------------------------------
         # 3b. EVALUATE: DEPENDENCY_FAILURE (DEF-04 & Strict Gating)
         # ----------------------------------------------------
+        probe_event_types = {
+            EvidenceType.LIVENESS_PROBE_FAILED,
+            EvidenceType.READINESS_PROBE_FAILED,
+            EvidenceType.PROBE_TIMEOUT,
+        }
         dep_evs = getattr(validation_result, "dependency_evidences", []) or []
         dep_types = {e.evidence_type for e in dep_evs}
         has_dep_conn_log = (
             EvidenceType.LOG_CONNECTION_FAILURE in ev_types
             or EvidenceType.LOG_CONNECTION_FAILURE in dep_types
             or any(
-                "getaddrinfo" in e.description.lower()
-                or "not ready yet" in e.description.lower()
-                or "connection refused" in e.description.lower()
-                or "econnrefused" in e.description.lower()
-                or "enotfound" in e.description.lower()
+                e.evidence_type not in probe_event_types
+                and (
+                    "getaddrinfo" in e.description.lower()
+                    or "not ready yet" in e.description.lower()
+                    or "connection refused" in e.description.lower()
+                    or "econnrefused" in e.description.lower()
+                    or "enotfound" in e.description.lower()
+                )
                 for e in [*valid_evs, *dep_evs]
             )
         )
@@ -431,8 +439,9 @@ class CauseEvaluator:
         has_high_latency = EvidenceType.HIGH_LATENCY in ev_types or bool(
             payload and payload.metrics and (payload.metrics.latency or 0.0) >= 250.0
         )
+        is_scale_down_flow = str(getattr(payload, "risk_type", "") or "").upper() == "SCALE_DOWN_CANDIDATE"
         has_target_pod_fault = bool(
-            symptoms
+            (symptoms and not is_scale_down_flow)
             or any(
                 e.evidence_type in {
                     EvidenceType.CRASH_LOOP_BACKOFF,
@@ -463,7 +472,6 @@ class CauseEvaluator:
             and len(parsed_conn_dts) == len(conn_log_items)
             and all((now_utc - dt).total_seconds() > stale_dep_cutoff_sec for dt in parsed_conn_dts)
         )
-        is_scale_down_flow = str(getattr(payload, "risk_type", "") or "").upper() == "SCALE_DOWN_CANDIDATE"
         ignore_stale_dep_noise = (
             has_dep_conn_log
             and not has_real_dep_fault
@@ -477,7 +485,10 @@ class CauseEvaluator:
             conn_logs = [
                 e.description for e in [*valid_evs, *dep_evs]
                 if e.evidence_type == EvidenceType.LOG_CONNECTION_FAILURE
-                or any(k in e.description.lower() for k in ["connection", "not ready", "enotfound", "econnrefused", "refused", "timeout"])
+                or (
+                    e.evidence_type not in probe_event_types
+                    and any(k in e.description.lower() for k in ["connection", "not ready", "enotfound", "econnrefused", "refused", "timeout"])
+                )
             ]
             dep_errors = [
                 e.description for e in dep_evs

@@ -1271,10 +1271,17 @@ export const AIPipelineFlowCanvas = ({
 
   const isRcaActive = isAgentConnected && (openServiceIncidentsCount > 0 || (isRiskDetected && !isBenignDbCacheState));
   const autoActionStatus = isAgentConnected ? String(latestAutoAction?.execution_status || '').toUpperCase() : '';
-  const isAutoActionDone = autoActionStatus === 'SUCCEEDED' || autoActionStatus === 'COMPLETED';
+  const autoAgentDoneStatus = String(latestAutoAction?.result?.agent_status || '').toUpperCase();
+  const isAutoAgentFinished =
+    autoAgentDoneStatus === 'COMPLETED' || autoAgentDoneStatus === 'SUCCEEDED';
+  const isAutoActionDone =
+    autoActionStatus === 'SUCCEEDED' ||
+    autoActionStatus === 'COMPLETED' ||
+    (autoActionStatus === 'RUNNING' && isAutoAgentFinished && recoveryStats.verifyingCount === 0);
   const isAutoActionInProgress =
     isAgentConnected &&
-    (autoActionStatus === 'RUNNING' ||
+    ((autoActionStatus === 'RUNNING' &&
+      (!isAutoAgentFinished || recoveryStats.verifyingCount > 0 || openServiceIncidentsCount > 0)) ||
       (!isCircuitBreakerTripped &&
         openServiceIncidentsCount > 0 &&
         ['AUTO', 'AUTOMATIC', 'AUTONOMOUS'].includes(String(latestAutoAction?.execution_mode || '').toUpperCase()) &&

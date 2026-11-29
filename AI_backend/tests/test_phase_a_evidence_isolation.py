@@ -612,3 +612,48 @@ def test_a20_stale_connection_log_with_healthy_target_not_dependency_failure(rca
         payload=payload,
     )
     assert concl.cause_code != "dependency_failure"
+
+
+# ==============================================================================
+# TEST A21: Startup K8s probe "connection refused" during SCALE_DOWN_CANDIDATE
+# must NOT be misclassified as dependency_failure (74%)
+# ==============================================================================
+def test_a21_probe_connection_refused_during_scale_down_not_dependency_failure(rca_agent):
+    """A21: Probe startup 'connect: connection refused' trên chính target pod không phải lỗi dependency thượng nguồn."""
+    payload = RCARequest(
+        service_id="ecommerce-store-app",
+        risk_type="SCALE_DOWN_CANDIDATE",
+        confidence=0.87,
+        metrics=MetricPoint(
+            cpu=2.0, ram=31.6, disk=12.0, latency=10.0,
+            request_rate=2.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=4,
+        ),
+        kubernetes=KubernetesData(
+            workload_name="ecommerce-store-app",
+            workload_type="Deployment",
+            desired_replicas=4,
+            available_replicas=4,
+            pod_status="Running",
+            events=[
+                'Readiness probe failed: Get "http://10.244.1.63:8080/health": dial tcp 10.244.1.63:8080: connect: connection refused',
+                'Liveness probe failed: Get "http://10.244.1.63:8080/health": dial tcp 10.244.1.63:8080: connect: connection refused',
+                'Readiness probe failed: Get "http://10.244.1.61:8080/health": dial tcp 10.244.1.61:8080: connect: connection refused',
+            ],
+            all_pods=[
+                PodInfo(pod_name="ecommerce-store-app-766895947d-kq6xd", status="Running", ready=True, restart_count=0),
+                PodInfo(pod_name="ecommerce-store-app-766895947d-tg4g2", status="Running", ready=True, restart_count=0),
+                PodInfo(pod_name="mongodb-0", status="Running", ready=True, restart_count=0),
+                PodInfo(pod_name="mongodb-1", status="Running", ready=True, restart_count=0),
+            ],
+        ),
+    )
+    concl = rca_agent.analyze(
+        prediction=None,
+        metrics=MetricsAnalysisAgent().analyze(payload.metrics),
+        logs=LogAnalysisAgent().analyze(payload.logs or []),
+        kubernetes=KubernetesEventAgent().analyze(payload.kubernetes),
+        kubernetes_raw=payload.kubernetes,
+        payload=payload,
+    )
+    assert concl.cause_code != "dependency_failure"
+    assert concl.cause_code == "underutilized"

@@ -633,16 +633,17 @@ export class AiService {
           );
 
           // If this batch carries timestamps, require enough clean post-settling samples (>= 6)
-          // before judging the action; after 120s allow >= 3 samples so verification does not stall past 2 rounds,
-          // with a hard 180s failsafe ceiling.
+          // before judging the action; relax cleanly after 90s (>=4) and 115s (>=3), with a 150s failsafe ceiling.
           const minRequiredSamples =
-            actualDurationMs >= 120_000
+            actualDurationMs >= 115_000
               ? 3
-              : RecoveryVerificationService.MIN_POST_ACTION_SEQUENCE_SAMPLES;
+              : actualDurationMs >= 90_000
+                ? 4
+                : RecoveryVerificationService.MIN_POST_ACTION_SEQUENCE_SAMPLES;
           if (
             postFilter.hasTimestamps &&
             postFilter.filtered.length < minRequiredSamples &&
-            actualDurationMs < 180_000
+            actualDurationMs < 150_000
           ) {
             continue;
           }

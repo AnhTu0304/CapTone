@@ -592,11 +592,18 @@ export class TelemetryAggregatorService {
       console.warn('[TelemetryAggregator] Could not query deployment replicas:', e);
     }
 
-    // 2.7 Build active_k8s_events (only last 5 minutes & after settlingCutoff; ignore MinimumReplicasUnavailable when pods are healthy)
+    // 2.7 Build active_k8s_events (only last 5 minutes & after settlingCutoff; ignore MinimumReplicasUnavailable or stale startup probes when all live pods are healthy)
     const activeCutoffMs = Math.max(
       Date.now() - 5 * 60 * 1000,
       settlingCutoff ? settlingCutoff.getTime() : 0
     );
+    const livePodNames = new Set(
+      allPods.map((p: any) => String(p.pod_name || '').toLowerCase()).filter(Boolean)
+    );
+    const isAllLivePodsHealthyNo5xx =
+      !podIssueActive &&
+      healthyRunningPodCount >= Math.max(1, desiredReplicas ?? 1) &&
+      (latestMetrics?.http_5xx_rate ?? 0) < 1;
     const activeK8sEvents = eventRows
       .filter((r: any) => {
         const ts = new Date(r.last_seen_at || r.first_seen_at || 0).getTime();
@@ -607,6 +614,14 @@ export class TelemetryAggregatorService {
           healthyRunningPodCount >= Math.max(1, desiredReplicas ?? 1)
         ) {
           return false;
+        }
+        if (isAllLivePodsHealthyNo5xx && String(r.reason || '').toLowerCase() === 'unhealthy') {
+          const evPodLower = String(r.pod_name || '').toLowerCase();
+          const isFromTerminatedPod = Boolean(evPodLower && livePodNames.size > 0 && !livePodNames.has(evPodLower));
+          const isSettledStartupProbe = Date.now() - ts > 90_000;
+          if (isFromTerminatedPod || isSettledStartupProbe) {
+            return false;
+          }
         }
         return true;
       })

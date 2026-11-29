@@ -66,6 +66,10 @@ describe('Post-action recovery verification window & pre-action sample filtering
       RecoveryVerificationService.getActionSettlingCooldownSeconds('TEMPORARY_IP_BLOCK', {}),
       15
     );
+    assert.strictEqual(
+      RecoveryVerificationService.getActionSettlingCooldownSeconds('SCALE_REPLICAS', {}),
+      12
+    );
 
     const completedAtMs = Date.now() - 60_000;
     // Indices 0..4 (5 points) are <= completedAt + 25s with 100% 5xx; indices 5..11 (7 points) are healthy after settling
@@ -496,5 +500,59 @@ describe('Post-action recovery verification window & pre-action sample filtering
       !executedSql.some((q) => q.includes('INSERT INTO healing_actions')),
       'Must respect cooldown after verification completes instead of spawning back-to-back scale-up'
     );
+  });
+
+  test('verifyPendingActionsOnFallback resolves healthy SCALE_REPLICAS in first batch after 12s grace', async () => {
+    const finalizedCalls: any[] = [];
+    const completed50sAgoMs = Date.now() - 50_000;
+
+    mock.method(WorkloadModel, 'resolveK8sTarget', async (svc: string) => ({
+      targetName: svc,
+      workloadId: null,
+      namespace: 'test-lab',
+      workloadType: 'Deployment',
+    }));
+    mock.method(HealingActionModel, 'finalizeRecoveryVerificationOutcome', async (id: string, verification: any) => {
+      finalizedCalls.push({ id, verification });
+      return { id };
+    });
+    mock.method(pool, 'query', async (sql: string) => {
+      if (typeof sql === 'string' && sql.includes('FROM healing_actions h') && sql.includes('AS effective_completed_at')) {
+        return {
+          rows: [
+            {
+              id: 'act-scale-fast-1',
+              incident_id: 'inc-scale-fast-1',
+              action_code: 'SCALE_REPLICAS',
+              action_result: { agent_status: 'COMPLETED', details: { rollout_settled: false } },
+              effective_completed_at: new Date(completed50sAgoMs).toISOString(),
+            },
+          ],
+          rowCount: 1,
+        } as any;
+      }
+      return { rows: [], rowCount: 0 } as any;
+    });
+
+    // 7 clean samples strictly > 12s after completion (50s old action -> completes in 1st batch instead of spilling over 120s)
+    const firstPostMs = completed50sAgoMs + 12_000 + 5_000;
+    const healthyBatch: ITelemetrySample[] = Array.from({ length: 12 }, (_, idx) => ({
+      cpu: 5,
+      ram: 31,
+      disk: 12,
+      request_rate: 2,
+      latency: 10,
+      http_5xx_rate: 0,
+      pod_restart_count: 0,
+      replica_count: 2,
+      time_bucket: new Date(firstPostMs + (idx - 5) * 5_000).toISOString(),
+    }));
+
+    await TelemetryPipelineService.verifyPendingActionsOnFallback('ecommerce-store-app', CLUSTER_ID, healthyBatch, ORG_ID);
+
+    assert.strictEqual(finalizedCalls.length, 1);
+    assert.strictEqual(finalizedCalls[0].verification.verified, true);
+    assert.strictEqual(finalizedCalls[0].verification.details.status, 'VERIFIED_HEALTHY');
+    assert.strictEqual(finalizedCalls[0].verification.details.sample_count, 7);
   });
 });

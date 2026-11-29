@@ -476,11 +476,13 @@ export class TelemetryPipelineService {
 
       if (postFilter.hasTimestamps) {
         const minRequiredSamples =
-          elapsedMs >= 120_000
+          elapsedMs >= 115_000
             ? 3
-            : RecoveryVerificationService.MIN_POST_ACTION_SEQUENCE_SAMPLES;
-        if (postFilter.filtered.length < minRequiredSamples && elapsedMs < 180_000) {
-          // Wait for next batch unless >=120s elapsed with >=3 samples or 180s failsafe reached
+            : elapsedMs >= 90_000
+              ? 4
+              : RecoveryVerificationService.MIN_POST_ACTION_SEQUENCE_SAMPLES;
+        if (postFilter.filtered.length < minRequiredSamples && elapsedMs < 150_000) {
+          // Wait for next batch unless >=90s (>=4 samples), >=115s (>=3 samples), or 150s failsafe reached
           continue;
         }
         evalSeq = postFilter.filtered;
@@ -591,7 +593,7 @@ export class TelemetryPipelineService {
           targetAliasesLower,
           validTargetWorkloadId,
           canonicalTargetName,
-          minAgeSeconds: 65,
+          minAgeSeconds: 45,
           resolveIncidentOnPass: false,
         });
       } catch (err: any) {

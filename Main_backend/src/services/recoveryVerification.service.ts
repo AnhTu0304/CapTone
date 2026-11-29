@@ -103,6 +103,9 @@ export class RecoveryVerificationService {
       return this.POST_ROLLOUT_SETTLED_GRACE_SECONDS;
     }
     if (this.ROLLOUT_SENSITIVE_ACTIONS.has(normalizedAction)) {
+      if (normalizedAction.startsWith('SCALE_')) {
+        return 12;
+      }
       return this.POST_ROLLOUT_UNSETTLED_GRACE_SECONDS;
     }
     return 15;

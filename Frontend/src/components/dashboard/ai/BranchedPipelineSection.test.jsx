@@ -769,4 +769,36 @@ describe('Diagram 2 Branched Pipeline Architecture (Full 01->03 + 4 Agents -> 16
     );
     expect(screen.getByText(/0\/6 Luật Vi Phạm \(An toàn\)/i)).toBeInTheDocument();
   });
+
+  test('stops showing Nhánh AUTO Đang thực thi once agent_status is COMPLETED and incident/verification closed', () => {
+    render(
+      <AIPipelineFlowCanvas
+        selectedService="ecommerce-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={2}
+        pipelineContext={{
+          openServiceIncidentsCount: 0,
+          pendingServiceApprovalsCount: 0,
+          isCircuitBreakerTripped: false,
+          latestAutoAction: {
+            id: 'act-23',
+            action_code: 'SCALE_REPLICAS',
+            execution_mode: 'AUTO',
+            execution_status: 'RUNNING',
+            result: { agent_status: 'COMPLETED' },
+          },
+          recoveryStats: { totalActions: 23, succeededCount: 14, failedCount: 9, runningCount: 0, verifyingCount: 0 },
+          actionTimeline: [],
+        }}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('d2-toggle-all-btn'));
+    const autoCard = screen.getByText('Nhánh AUTO • K8s Agent').closest('[data-inspector-trigger="true"]');
+    expect(autoCard.textContent).toMatch(/Sẵn sàng/i);
+    expect(autoCard.textContent).not.toMatch(/Đang thực thi/i);
+  });
 });

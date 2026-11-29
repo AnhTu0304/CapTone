@@ -1466,13 +1466,13 @@ export const OverviewPage = () => {
       const tsMs = ts ? new Date(ts).getTime() : 0;
       if (tsMs && tsMs < nowMs - ONE_DAY_MS) return; // Chỉ lấy các hành động trong vòng 24 giờ qua
       const isRecentAction = tsMs > Date.now() - 180000; // Trong vòng 3 phút
-      const isWithinVerifyWindow = !tsMs || tsMs > Date.now() - 10 * 60 * 1000; // Quá 10 phút coi như đã qua cửa sổ hậu kiểm live
+      const isWithinVerifyWindow = !tsMs || tsMs > Date.now() - 5 * 60 * 1000; // Quá 5 phút coi như đã qua cửa sổ hậu kiểm live (failsafe BE 150s)
 
       // Bảo toàn tính trung thực của lịch sử vòng lặp tự trị MAPE-K:
       // 1. verResult === true: Xác minh hoàn tất và thành công -> "Đã phục hồi" (Xanh).
       // 2. verResult === false hoặc execStatus === 'FAILED': Thất bại -> "Chưa phục hồi" (Đỏ).
-      // 3. verResult === null và execStatus === 'SUCCEEDED': Đang chờ 60s hậu kiểm -> "Đang hậu kiểm" (Tuyệt đối không gán nhãn Đã phục hồi sớm!).
-      //    (Chỉ những action cũ > 3 phút trên sự cố đã đóng hoặc đã quá cửa sổ hậu kiểm > 10 phút không có bản ghi verification mới ngừng quay trạng thái chờ).
+      // 3. verResult === null và execStatus === 'SUCCEEDED' (hoặc RUNNING nhưng agent_status COMPLETED): Đang chờ hậu kiểm -> "Đang hậu kiểm" (Tuyệt đối không gán nhãn Đã phục hồi sớm!).
+      //    (Chỉ những action cũ > 3 phút trên sự cố đã đóng hoặc đã quá cửa sổ hậu kiểm > 5 phút không có bản ghi verification mới ngừng quay trạng thái chờ).
       const isActionIncidentResolved =
         (merged.incident_id && resolvedIncidentIds.has(merged.incident_id)) ||
         isIncidentResolved;
@@ -1481,10 +1481,11 @@ export const OverviewPage = () => {
       const isAgentAwaitingVerify =
         execStatus === 'RUNNING' && (agentDoneStatus === 'COMPLETED' || agentDoneStatus === 'SUCCEEDED');
       const isExecCompleted = execStatus === 'SUCCEEDED' || execStatus === 'COMPLETED';
+      const isActionFinishedByAgentOrExec = isExecCompleted || isAgentAwaitingVerify;
 
       const isVerifiedRecovered =
         verResult === true ||
-        (verResult === null && isExecCompleted && ((!isRecentAction && isActionIncidentResolved) || !isWithinVerifyWindow));
+        (verResult === null && isActionFinishedByAgentOrExec && ((!isRecentAction && isActionIncidentResolved) || !isWithinVerifyWindow));
 
       const isFailedOrUnrecovered =
         execStatus === 'FAILED' ||
@@ -1493,7 +1494,7 @@ export const OverviewPage = () => {
       const isVerifying =
         verResult === null &&
         isWithinVerifyWindow &&
-        (isExecCompleted || isAgentAwaitingVerify) &&
+        isActionFinishedByAgentOrExec &&
         !isVerifiedRecovered &&
         !isFailedOrUnrecovered;
 
