@@ -138,6 +138,7 @@ export class TelemetryAggregatorService {
     options?: {
       clusterId?: string;
       windowMinutes?: number;
+      logWindowMinutes?: number;
       logLimit?: number;
       eventLimit?: number;
       organizationId?: string;
@@ -146,41 +147,77 @@ export class TelemetryAggregatorService {
   ): Promise<RcaContext> {
     const clusterId = options?.clusterId;
     const windowMinutes = options?.windowMinutes ?? 30;
+    const effectiveLogWindowMinutes = options?.logWindowMinutes ?? Math.min(windowMinutes, 10);
     const logLimit = Math.min(Math.max(options?.logLimit ?? 30, 5), 100);
     const eventLimit = Math.min(Math.max(options?.eventLimit ?? 20, 5), 100);
 
-    // 2.1 Delegate log filtering to LogModel
-    const logRows = await LogModel.findPrioritizedByService(serviceId, windowMinutes, logLimit);
-    const formattedLogs: string[] = logRows.map((r) => {
-      const timeStr = new Date(r.occurred_at).toISOString();
-      const podPrefix = r.pod_id ? `[${r.pod_id}] ` : '';
-      return `[${timeStr}] [${(r.level || 'INFO').toUpperCase()}] ${podPrefix}${r.message}`;
-    });
-
-    // 2.15 Resolve canonical Kubernetes workload/namespace target + post-healing settling window
+    // 2.1 Resolve canonical Kubernetes workload/namespace target + post-healing/post-recovery settling window
     const targetInfo = await WorkloadModel.resolveK8sTarget(serviceId, clusterId);
     const canonicalName = targetInfo.targetName || serviceId;
     const aliasNames = Array.from(new Set([serviceId, canonicalName].filter(Boolean)));
     const aliasLower = aliasNames.map((n) => n.toLowerCase());
+    const depAliases = Array.from(
+      new Set([...aliasLower, 'mongodb', 'mongo', 'postgres', 'postgresql', 'mysql', 'redis'])
+    );
 
     let settlingCutoff: Date | null = null;
+    const pickLaterDate = (current: Date | null, candidate: Date | null): Date | null => {
+      if (!candidate || isNaN(candidate.getTime())) return current;
+      if (!current || candidate.getTime() > current.getTime()) return candidate;
+      return current;
+    };
     try {
       const latestHealRes = await pool.query(
-        `SELECT MAX(completed_at) AS latest_completed_at
-         FROM healing_actions
-         WHERE execution_status::text IN ('COMPLETED', 'SUCCEEDED')
-           AND completed_at >= NOW() - interval '30 minutes'
+        `SELECT
+           MAX(h.completed_at) FILTER (
+             WHERE LOWER(COALESCE(h.target_name, '')) = ANY($1)
+                OR ($2::text IS NOT NULL AND h.target_id::text = $2)
+           ) AS target_completed_at,
+           MAX(h.completed_at) FILTER (
+             WHERE LOWER(COALESCE(h.target_name, '')) = ANY($3)
+               AND ($4::text IS NULL OR i.cluster_id IS NULL OR i.cluster_id::text = $4::text)
+           ) AS dep_completed_at
+         FROM healing_actions h
+         LEFT JOIN incidents i ON i.id = h.incident_id
+         WHERE h.execution_status::text IN ('COMPLETED', 'SUCCEEDED')
+           AND h.completed_at >= NOW() - interval '30 minutes'
+           AND (
+             LOWER(COALESCE(h.target_name, '')) = ANY($3)
+             OR ($2::text IS NOT NULL AND h.target_id::text = $2)
+           );`,
+        [aliasLower, targetInfo.workloadId, depAliases, clusterId || null]
+      );
+      const targetHealAt = latestHealRes.rows[0]?.target_completed_at
+        ? new Date(latestHealRes.rows[0].target_completed_at)
+        : null;
+      if (targetHealAt && !isNaN(targetHealAt.getTime())) {
+        settlingCutoff = pickLaterDate(settlingCutoff, new Date(targetHealAt.getTime() + 45000));
+      }
+      const depHealAt = latestHealRes.rows[0]?.dep_completed_at
+        ? new Date(latestHealRes.rows[0].dep_completed_at)
+        : null;
+      if (depHealAt && !isNaN(depHealAt.getTime())) {
+        settlingCutoff = pickLaterDate(settlingCutoff, new Date(depHealAt.getTime() + 45000));
+      }
+
+      const resolvedIncRes = await pool.query(
+        `SELECT MAX(resolved_at) AS latest_resolved_at
+         FROM incidents
+         WHERE status = 'RESOLVED'
+           AND resolved_at IS NOT NULL
+           AND resolved_at >= NOW() - interval '30 minutes'
+           AND ($3::text IS NULL OR cluster_id IS NULL OR cluster_id::text = $3::text)
            AND (
              LOWER(COALESCE(target_name, '')) = ANY($1)
              OR ($2::text IS NOT NULL AND target_id::text = $2)
            );`,
-        [aliasLower, targetInfo.workloadId]
+        [aliasLower, targetInfo.workloadId, clusterId || null]
       );
-      const latestHealAt = latestHealRes.rows[0]?.latest_completed_at
-        ? new Date(latestHealRes.rows[0].latest_completed_at)
-        : null;
-      if (latestHealAt && !isNaN(latestHealAt.getTime())) {
-        settlingCutoff = new Date(latestHealAt.getTime() + 45000);
+      if (resolvedIncRes.rows[0]?.latest_resolved_at) {
+        settlingCutoff = pickLaterDate(
+          settlingCutoff,
+          new Date(resolvedIncRes.rows[0].latest_resolved_at)
+        );
       }
 
       const recoveryDates = await Promise.all(
@@ -188,15 +225,25 @@ export class TelemetryAggregatorService {
       );
       for (const recAt of recoveryDates) {
         if (recAt && !isNaN(recAt.getTime())) {
-          const recCutoff = new Date(recAt.getTime() + 15000);
-          if (!settlingCutoff || recCutoff.getTime() > settlingCutoff.getTime()) {
-            settlingCutoff = recCutoff;
-          }
+          settlingCutoff = pickLaterDate(settlingCutoff, new Date(recAt.getTime() + 15000));
         }
       }
     } catch {
       // Non-blocking settling window check
     }
+
+    // 2.15 Query prioritized logs strictly within recent log window & after post-recovery settling cutoff
+    const logRows = await LogModel.findPrioritizedByService(
+      serviceId,
+      effectiveLogWindowMinutes,
+      logLimit,
+      settlingCutoff
+    );
+    const formattedLogs: string[] = logRows.map((r) => {
+      const timeStr = new Date(r.occurred_at).toISOString();
+      const podPrefix = r.pod_id ? `[${r.pod_id}] ` : '';
+      return `[${timeStr}] [${(r.level || 'INFO').toUpperCase()}] ${podPrefix}${r.message}`;
+    });
 
     // 2.2 Delegate K8s event filtering to KubernetesEventModel (with post-recovery cutoff)
     const eventSets = await Promise.all(
@@ -686,6 +733,7 @@ export class TelemetryAggregatorService {
       clusterId: options?.clusterId,
       organizationId: options?.organizationId,
       windowMinutes,
+      logWindowMinutes: 10,
       latestMetrics,
     });
 

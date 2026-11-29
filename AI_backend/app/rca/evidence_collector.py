@@ -12,6 +12,17 @@ from app.schemas.metrics import MetricsAnalysisResult
 from app.schemas.rca import RCARequest
 
 
+_ISO_BRACKET_TS_RE = re.compile(
+    r"\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\]"
+)
+
+
+def _extract_iso_bracket_timestamp(text: str) -> str | None:
+    """Extract leading or bracketed ISO-8601 timestamp from structured log/event text."""
+    ts_match = _ISO_BRACKET_TS_RE.search(text or "")
+    return ts_match.group(1) if ts_match else None
+
+
 def _is_pod_belonging_to_workload(
     pod_name: str,
     pod_info: PodInfo | None,
@@ -85,10 +96,7 @@ def _resolve_event_identity(
                 has_structured_metadata = True
     else:
         ev_text = str(event)
-        # Parse ISO timestamp in bracket if present
-        ts_match = re.search(r"\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\]", ev_text)
-        if ts_match:
-            event_timestamp = ts_match.group(1)
+        event_timestamp = _extract_iso_bracket_timestamp(ev_text)
 
     # 1. Structured metadata handling
     if has_structured_metadata:
@@ -533,6 +541,7 @@ class EvidenceCollector:
         # ----------------------------------------------------
         raw_logs = payload.logs or []
         for line in raw_logs[:100]:
+            extracted_log_ts = _extract_iso_bracket_timestamp(line)
             # Extract pod UID from line prefix if format is [timestamp] [level] [pod_uid] message
             log_uid_match = re.search(r"\[([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\]", line)
             extracted_log_uid = log_uid_match.group(1) if log_uid_match else None
@@ -566,7 +575,7 @@ class EvidenceCollector:
                     evidence_type=EvidenceType.LOG_OOM_PATTERN,
                     target_resource=log_res,
                     target_uid=log_target_uid,
-                    timestamp=None,
+                    timestamp=extracted_log_ts,
                     value={"log_snippet": line[:500]},
                     description=f"Nhật ký container ghi nhận lỗi tràn bộ nhớ: '{line[:120]}'",
                     reliability=0.90,
@@ -581,7 +590,7 @@ class EvidenceCollector:
                     evidence_type=EvidenceType.LOG_DISK_FULL,
                     target_resource=log_res,
                     target_uid=log_target_uid,
-                    timestamp=None,
+                    timestamp=extracted_log_ts,
                     value={"log_snippet": line[:500]},
                     description=f"Nhật ký container ghi nhận đầy ổ đĩa: '{line[:120]}'",
                     reliability=0.90,
@@ -596,7 +605,7 @@ class EvidenceCollector:
                     evidence_type=EvidenceType.LOG_CONNECTION_FAILURE,
                     target_resource=log_res,
                     target_uid=log_target_uid,
-                    timestamp=None,
+                    timestamp=extracted_log_ts,
                     value={"log_snippet": line[:500]},
                     description=f"Nhật ký ghi nhận lỗi kết nối phụ thuộc: '{line[:120]}'",
                     reliability=0.85,
@@ -611,7 +620,7 @@ class EvidenceCollector:
                     evidence_type=EvidenceType.LOG_TIMEOUT,
                     target_resource=log_res,
                     target_uid=log_target_uid,
-                    timestamp=None,
+                    timestamp=extracted_log_ts,
                     value={"log_snippet": line[:500]},
                     description=f"Nhật ký ghi nhận timeout yêu cầu: '{line[:120]}'",
                     reliability=0.80,
@@ -627,7 +636,7 @@ class EvidenceCollector:
                     evidence_type=EvidenceType.LOG_CRASH_PANIC,
                     target_resource=log_res,
                     target_uid=log_target_uid,
-                    timestamp=None,
+                    timestamp=extracted_log_ts,
                     value={"log_snippet": line[:500]},
                     description=f"Nhật ký ghi nhận ứng dụng bị sập nghiêm trọng: '{line[:120]}'",
                     reliability=0.90,

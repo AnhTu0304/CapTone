@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 from app.rca.models import (
@@ -410,17 +411,69 @@ class CauseEvaluator:
                 for e in [*valid_evs, *dep_evs]
             )
         )
-        has_dep_unhealthy = (
-            EvidenceType.CRASH_LOOP_BACKOFF in dep_types
-            or EvidenceType.POD_RESTART_COUNT_HIGH in dep_types
-            or EvidenceType.LOG_CRASH_PANIC in dep_types
-            or any(e.attribution_status == EvidenceAttribution.DEPENDENCY for e in dep_evs)
+        has_real_dep_fault = any(
+            e.evidence_type in {
+                EvidenceType.CRASH_LOOP_BACKOFF,
+                EvidenceType.POD_RESTART_COUNT_HIGH,
+                EvidenceType.LOG_CRASH_PANIC,
+                EvidenceType.LOG_OOM_PATTERN,
+                EvidenceType.OOM_KILLED,
+            }
+            for e in dep_evs
+        )
+        has_dep_unhealthy = has_real_dep_fault or any(
+            e.attribution_status == EvidenceAttribution.DEPENDENCY for e in dep_evs
         )
 
-        has_5xx = EvidenceType.HIGH_HTTP_5XX_RATE in ev_types
-        has_high_latency = EvidenceType.HIGH_LATENCY in ev_types
+        has_5xx = EvidenceType.HIGH_HTTP_5XX_RATE in ev_types or bool(
+            payload and payload.metrics and (payload.metrics.http_5xx_rate or 0.0) >= 1.0
+        )
+        has_high_latency = EvidenceType.HIGH_LATENCY in ev_types or bool(
+            payload and payload.metrics and (payload.metrics.latency or 0.0) >= 250.0
+        )
+        has_target_pod_fault = bool(
+            symptoms
+            or any(
+                e.evidence_type in {
+                    EvidenceType.CRASH_LOOP_BACKOFF,
+                    EvidenceType.POD_RESTART_COUNT_HIGH,
+                    EvidenceType.IMAGE_PULL_BACKOFF,
+                    EvidenceType.FAILED_SCHEDULING,
+                }
+                for e in valid_evs
+            )
+        )
+        conn_log_items = [
+            e for e in [*valid_evs, *dep_evs]
+            if e.evidence_type == EvidenceType.LOG_CONNECTION_FAILURE
+        ]
+        stale_dep_cutoff_sec = float(os.getenv("DEPENDENCY_LOG_STALE_SECONDS", "300"))
+        now_utc = datetime.now(timezone.utc)
+        parsed_conn_dts: list[datetime] = []
+        for ce in conn_log_items:
+            raw_ts = getattr(ce, "timestamp", None)
+            if isinstance(raw_ts, str) and raw_ts.strip():
+                try:
+                    dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+                    parsed_conn_dts.append(dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc))
+                except ValueError:
+                    pass
+        all_conn_logs_stale = bool(
+            conn_log_items
+            and len(parsed_conn_dts) == len(conn_log_items)
+            and all((now_utc - dt).total_seconds() > stale_dep_cutoff_sec for dt in parsed_conn_dts)
+        )
+        is_scale_down_flow = str(getattr(payload, "risk_type", "") or "").upper() == "SCALE_DOWN_CANDIDATE"
+        ignore_stale_dep_noise = (
+            has_dep_conn_log
+            and not has_real_dep_fault
+            and not has_5xx
+            and not has_high_latency
+            and not has_target_pod_fault
+            and (is_scale_down_flow or all_conn_logs_stale)
+        )
 
-        if has_dep_conn_log or (dep_evs and (has_5xx or has_high_latency)):
+        if not ignore_stale_dep_noise and (has_dep_conn_log or (dep_evs and (has_5xx or has_high_latency))):
             conn_logs = [
                 e.description for e in [*valid_evs, *dep_evs]
                 if e.evidence_type == EvidenceType.LOG_CONNECTION_FAILURE

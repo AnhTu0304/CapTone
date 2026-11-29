@@ -4,6 +4,8 @@ import { pool } from '../config/database';
 import { LogModel } from '../models/log.model';
 import { LogsRetentionService } from '../services/logsRetention.service';
 import { AgentWsMessageSchema } from '../schemas/agentWebSocket.schema';
+import { TelemetryAggregatorService } from '../services/telemetryAggregator.service';
+import { WorkloadModel, KubernetesEventModel } from '../models';
 
 describe('Logs Query Optimization, Batch Ingestion & TTL Retention', () => {
   after(() => {
@@ -141,5 +143,52 @@ describe('Logs Query Optimization, Batch Ingestion & TTL Retention', () => {
     assert.strictEqual(purgeRes.totalPurged, 5290);
     assert.strictEqual(purgeRes.batchesExecuted, 3);
     assert.ok(executedSql.some((q) => q.includes('ANALYZE public.logs')));
+  });
+
+  test('LogModel.findPrioritizedByService supports optional afterTimestamp cutoff and TelemetryAggregatorService.buildRcaContext forwards recovery cutoff', async (t) => {
+    const sqlCalls: Array<{ sql: string; params: any[] }> = [];
+    const resolvedAt = new Date('2026-11-29T12:27:30.000Z');
+    const capturedLogArgs: any[] = [];
+
+    t.mock.method(pool, 'query', async (sql: string, params: any[]) => {
+      sqlCalls.push({ sql, params });
+      if (typeof sql === 'string' && sql.includes('AS latest_resolved_at')) {
+        return { rows: [{ latest_resolved_at: resolvedAt.toISOString() }] } as any;
+      }
+      return { rows: [] } as any;
+    });
+
+    // 1. Direct LogModel call with explicit afterTimestamp binds $5 across UNION ALL branches
+    await LogModel.findPrioritizedByService('ecommerce-store-app', 10, 30, resolvedAt);
+    assert.strictEqual(sqlCalls.length, 1);
+    assert.ok(sqlCalls[0].sql.includes('AND occurred_at > $5'), 'Must filter occurred_at > $5 across log UNION branches');
+    assert.strictEqual(sqlCalls[0].params.length, 5);
+    assert.strictEqual(sqlCalls[0].params[1], 10);
+    assert.strictEqual(sqlCalls[0].params[4], resolvedAt);
+
+    // 2. buildRcaContext computes settlingCutoff BEFORE calling findPrioritizedByService and forwards logWindowMinutes
+    t.mock.method(WorkloadModel, 'resolveK8sTarget', async () => ({
+      workloadId: '46cc7435-0e81-41d5-866e-8d14b35581b5',
+      targetName: 'ecommerce-store-app',
+      namespace: 'test-lab',
+      workloadType: 'Deployment',
+    }));
+    t.mock.method(KubernetesEventModel, 'findLatestRecoveryTimeByService', async () => null);
+    t.mock.method(KubernetesEventModel, 'findWarningEventsByService', async () => []);
+    t.mock.method(LogModel, 'findPrioritizedByService', async (...args: any[]) => {
+      capturedLogArgs.push(args);
+      return [];
+    });
+
+    await TelemetryAggregatorService.buildRcaContext('ecommerce-store-app', {
+      clusterId: '8ea9ecbf-c5c2-44b2-b149-0f496665c0b6',
+      windowMinutes: 30,
+      logWindowMinutes: 10,
+    });
+
+    assert.strictEqual(capturedLogArgs.length, 1);
+    assert.strictEqual(capturedLogArgs[0][1], 10);
+    assert.ok(capturedLogArgs[0][3] instanceof Date, 'Expected settlingCutoff Date passed to findPrioritizedByService');
+    assert.strictEqual(capturedLogArgs[0][3].getTime(), resolvedAt.getTime());
   });
 });

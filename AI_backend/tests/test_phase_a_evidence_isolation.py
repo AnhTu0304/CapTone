@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import pytest
 from app.agents.kubernetes_agent import KubernetesEventAgent
 from app.agents.log_agent import LogAnalysisAgent
@@ -525,3 +526,89 @@ def test_a18_dependency_failure_without_causal_evidence_not_confirmed(rca_agent)
         assert concl.result.evidence_status != "CONFIRMED"
         assert concl.result.evidence_status == "PROBABLE"
         assert len(concl.result.missing_evidence) > 0
+
+
+# ==============================================================================
+# TEST A19: Stale MongoDB DNS log must NOT block idle SCALE_DOWN_CANDIDATE
+# ==============================================================================
+def test_a19_stale_dependency_log_does_not_block_healthy_scale_down(rca_agent):
+    """A19: Log ENOTFOUND cũ từ 25 phút trước khi pod đã khỏe (0% 5xx, 0ms) không được chặn SCALE_DOWN_CANDIDATE."""
+    stale_ts = (datetime.now(timezone.utc) - timedelta(minutes=25)).isoformat().replace("+00:00", "Z")
+    payload = RCARequest(
+        service_id="ecommerce-store-app",
+        risk_type="SCALE_DOWN_CANDIDATE",
+        confidence=0.87,
+        metrics=MetricPoint(
+            cpu=2.5, ram=42.0, disk=13.0, latency=8.0,
+            request_rate=0.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=4,
+        ),
+        logs=[
+            f"[{stale_ts}] [ERROR] [Auto-Sync Error] getaddrinfo ENOTFOUND mongodb-0.mongodb-service.test-lab.svc.cluster.local"
+        ],
+        kubernetes=KubernetesData(
+            workload_name="ecommerce-store-app",
+            workload_type="Deployment",
+            desired_replicas=4,
+            available_replicas=4,
+            pod_status="Running",
+            all_pods=[
+                PodInfo(pod_name="ecommerce-store-app-646f88ccfc-aaaa", status="Running", restart_count=0),
+                PodInfo(pod_name="mongodb-0", status="Running", restart_count=0),
+            ],
+        ),
+    )
+    concl = rca_agent.analyze(
+        prediction=None,
+        metrics=MetricsAnalysisAgent().analyze(payload.metrics),
+        logs=LogAnalysisAgent().analyze(payload.logs),
+        kubernetes=KubernetesEventAgent().analyze(payload.kubernetes),
+        kubernetes_raw=payload.kubernetes,
+        payload=payload,
+    )
+    assert concl.cause_code == "underutilized", f"Expected underutilized, got {concl.cause_code}"
+
+    rec = RecommendationAgent().recommend(
+        conclusion=concl,
+        kubernetes=payload.kubernetes,
+        metrics=payload.metrics,
+    )
+    assert rec.action == "SCALE_REPLICAS"
+    assert rec.action_parameters.target_replicas == 3
+
+
+# ==============================================================================
+# TEST A20: Stale connection log (>5m) with healthy target & deps does not trigger dependency_failure
+# ==============================================================================
+def test_a20_stale_connection_log_with_healthy_target_not_dependency_failure(rca_agent):
+    """A20: Log lỗi kết nối >5 phút trước khi cả target lẫn dependency đều Running/0% 5xx không bị kết luận dependency_failure."""
+    stale_ts = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat().replace("+00:00", "Z")
+    payload = RCARequest(
+        service_id="ecommerce-store-app",
+        metrics=MetricPoint(
+            cpu=10.0, ram=40.0, disk=15.0, latency=20.0,
+            request_rate=5.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=2,
+        ),
+        logs=[
+            f"[{stale_ts}] [ERROR] getaddrinfo ENOTFOUND mongodb-0.mongodb-service.test-lab.svc.cluster.local"
+        ],
+        kubernetes=KubernetesData(
+            workload_name="ecommerce-store-app",
+            workload_type="Deployment",
+            desired_replicas=2,
+            available_replicas=2,
+            pod_status="Running",
+            all_pods=[
+                PodInfo(pod_name="ecommerce-store-app-646f88ccfc-aaaa", status="Running", restart_count=0),
+                PodInfo(pod_name="mongodb-0", status="Running", restart_count=0),
+            ],
+        ),
+    )
+    concl = rca_agent.analyze(
+        prediction=None,
+        metrics=MetricsAnalysisAgent().analyze(payload.metrics),
+        logs=LogAnalysisAgent().analyze(payload.logs),
+        kubernetes=KubernetesEventAgent().analyze(payload.kubernetes),
+        kubernetes_raw=payload.kubernetes,
+        payload=payload,
+    )
+    assert concl.cause_code != "dependency_failure"

@@ -172,10 +172,14 @@ export class LogModel {
   public static async findPrioritizedByService(
     serviceId: string,
     windowMinutes: number = 30,
-    limit: number = 30
+    limit: number = 30,
+    afterTimestamp?: Date | null
   ): Promise<Array<{ level: string; message: string; occurred_at: Date; pod_id?: string }>> {
     const safeLimit = Math.min(Math.max(1, Number(limit) || 30), 200);
     const candidateLimit = Math.min(2000, Math.max(safeLimit * 25, 500));
+    const hasAfterCutoff =
+      afterTimestamp instanceof Date && !isNaN(afterTimestamp.getTime());
+    const afterClause = hasAfterCutoff ? '\n            AND occurred_at > $5' : '';
     const query = `
       WITH candidate_logs AS (
         (
@@ -183,7 +187,7 @@ export class LogModel {
           FROM logs
           WHERE metadata->>'service_id' = $1
             AND UPPER(level) IN ('FATAL', 'CRITICAL', 'ERROR', 'WARN', 'WARNING')
-            AND occurred_at >= NOW() - ($2 || ' minutes')::interval
+            AND occurred_at >= NOW() - ($2 || ' minutes')::interval${afterClause}
           ORDER BY occurred_at DESC
           LIMIT $4
         )
@@ -192,7 +196,7 @@ export class LogModel {
           SELECT id, level, message, occurred_at, metadata->>'pod_id' AS pod_id
           FROM logs
           WHERE metadata->>'service_id' = $1
-            AND occurred_at >= NOW() - ($2 || ' minutes')::interval
+            AND occurred_at >= NOW() - ($2 || ' minutes')::interval${afterClause}
           ORDER BY occurred_at DESC
           LIMIT $4
         )
@@ -201,7 +205,7 @@ export class LogModel {
           SELECT id, level, message, occurred_at, metadata->>'pod_id' AS pod_id
           FROM logs
           WHERE service_id = $1
-            AND occurred_at >= NOW() - ($2 || ' minutes')::interval
+            AND occurred_at >= NOW() - ($2 || ' minutes')::interval${afterClause}
           ORDER BY occurred_at DESC
           LIMIT $4
         )
@@ -210,7 +214,7 @@ export class LogModel {
           SELECT id, level, message, occurred_at, metadata->>'pod_id' AS pod_id
           FROM logs
           WHERE service_id IN (SELECT id::text FROM workloads WHERE name = $1 OR id::text = $1)
-            AND occurred_at >= NOW() - ($2 || ' minutes')::interval
+            AND occurred_at >= NOW() - ($2 || ' minutes')::interval${afterClause}
           ORDER BY occurred_at DESC
           LIMIT $4
         )
@@ -219,7 +223,7 @@ export class LogModel {
           SELECT id, level, message, occurred_at, metadata->>'pod_id' AS pod_id
           FROM logs
           WHERE pod_id IN (SELECT id FROM pods WHERE name LIKE $1 || '%')
-            AND occurred_at >= NOW() - ($2 || ' minutes')::interval
+            AND occurred_at >= NOW() - ($2 || ' minutes')::interval${afterClause}
           ORDER BY occurred_at DESC
           LIMIT $4
         )
@@ -253,7 +257,11 @@ export class LogModel {
       ORDER BY occurred_at ASC;
     `;
 
-    const res = await pool.query(query, [serviceId, windowMinutes, safeLimit, candidateLimit]);
+    const params: any[] = [serviceId, windowMinutes, safeLimit, candidateLimit];
+    if (hasAfterCutoff) {
+      params.push(afterTimestamp);
+    }
+    const res = await pool.query(query, params);
     return res.rows;
   }
 
