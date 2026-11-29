@@ -957,7 +957,7 @@ export class AiService {
             restartMetric === 0;
           const canContinueStaircaseScaleOut =
             !hasDirectScaleExecError &&
-            recentScaleOutFailures < 2 &&
+            recentScaleOutFailures < 3 &&
             hasActiveLoadSignal &&
             repCountMetric < 5;
 

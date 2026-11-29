@@ -213,6 +213,7 @@ class RecommendationAgent:
                 pods=target_pods,
                 nodes=kubernetes.nodes or [],
                 current_replicas=base_rep,
+                service_metrics=metrics,
             )
             action = two_tier_res.recommended_action
             target_replicas = two_tier_res.target_replicas
@@ -381,12 +382,20 @@ class RecommendationAgent:
 
         # Reassess an unsuccessful or partially successful non-escalated action (e.g., SCALE_REPLICAS).
         elif not is_untried_rollback and previous_action_result in {"FAILED", "PARTIAL"} and action == previous_action:
-            scale_fail_count = sum(
-                1
-                for item in (action_history.history if action_history else [])
-                if str(getattr(item, "action", "") or "").upper() == "SCALE_REPLICAS"
-                and str(getattr(item, "result", "") or "").upper() == "FAILED"
-            )
+            hist_items = list(action_history.history) if action_history else []
+            if any(getattr(item, "executed_at", None) for item in hist_items):
+                hist_items.sort(key=lambda item: str(getattr(item, "executed_at", "") or ""), reverse=True)
+
+            # Count consecutive failed SCALE_REPLICAS only since the most recent SUCCESS action,
+            # so older recovery cycles before a clean scale-down do not poison the next burst test.
+            scale_fail_count = 0
+            for item in hist_items:
+                item_res = str(getattr(item, "result", "") or "").upper()
+                item_act = str(getattr(item, "action", "") or "").upper()
+                if item_res == "SUCCESS":
+                    break
+                if item_act == "SCALE_REPLICAS" and item_res == "FAILED":
+                    scale_fail_count += 1
             direct_k8s_error_tokens = ("403", "forbidden", "not found", "timeout", "unsupported")
             has_direct_scale_err = any(
                 token in f"{getattr(item, 'failure_reason', '') or ''} {getattr(item, 'verification_result', '') or ''}".lower()

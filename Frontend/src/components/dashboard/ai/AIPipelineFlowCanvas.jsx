@@ -1204,14 +1204,16 @@ export const AIPipelineFlowCanvas = ({
       name: t('pipeline.rules.R1Name'),
       cond: t('pipeline.rules.R1Cond'),
       value: `${liveCpuVal.toFixed(0)}% / ${liveLatVal.toFixed(0)}ms`,
-      triggered: isAgentConnected && liveCpuVal > 80 && liveLatVal > 200,
+      triggered:
+        isAgentConnected &&
+        ((liveCpuVal > 80 && liveLatVal > 200) || (liveLatVal > 250 && liveCpuVal > 35)),
     },
     {
       id: 'R2',
       name: t('pipeline.rules.R2Name'),
       cond: t('pipeline.rules.R2Cond'),
       value: `${liveReqVal.toFixed(0)} r/s • ${isAgentConnected ? podCount : 0}p`,
-      triggered: isAgentConnected && liveReqVal > 500 && Number(podCount) <= 2,
+      triggered: isAgentConnected && liveReqVal > 40 && Number(podCount) <= 4,
     },
     {
       id: 'R3',
@@ -1491,8 +1493,16 @@ export const AIPipelineFlowCanvas = ({
           title: t('pipeline.inspector.ruleR1Title'),
           summary: t('pipeline.inspector.ruleR1Summary', { service: selectedService }),
           rows: [
-            { label: t('pipeline.inspector.ruleR1CpuNow'), value: t('pipeline.inspector.ruleR1CpuVal', { val: liveCpuVal.toFixed(1) }), highlight: liveCpuVal > 80 },
-            { label: t('pipeline.inspector.ruleR1LatNow'), value: t('pipeline.inspector.ruleR1LatVal', { val: liveLatVal.toFixed(0) }), highlight: liveLatVal > 200 },
+            {
+              label: t('pipeline.inspector.ruleR1CpuNow'),
+              value: t('pipeline.inspector.ruleR1CpuVal', { val: liveCpuVal.toFixed(1) }),
+              highlight: liveCpuVal > 80 || (liveCpuVal > 35 && liveLatVal > 250),
+            },
+            {
+              label: t('pipeline.inspector.ruleR1LatNow'),
+              value: t('pipeline.inspector.ruleR1LatVal', { val: liveLatVal.toFixed(0) }),
+              highlight: liveLatVal > 250 || (liveCpuVal > 80 && liveLatVal > 200),
+            },
             { label: t('pipeline.inspector.anomalyCode'), value: 'CPU_LATENCY_SATURATION' },
           ],
           nextStep: t('pipeline.inspector.ruleR1Next'),
@@ -1501,8 +1511,16 @@ export const AIPipelineFlowCanvas = ({
           title: t('pipeline.inspector.ruleR2Title'),
           summary: t('pipeline.inspector.ruleR2Summary', { service: selectedService }),
           rows: [
-            { label: t('pipeline.inspector.ruleR2ReqNow'), value: t('pipeline.inspector.ruleR2ReqVal', { val: liveReqVal.toFixed(1) }), highlight: liveReqVal > 500 },
-            { label: t('pipeline.inspector.ruleR2PodsNow'), value: t('pipeline.inspector.ruleR2PodsVal', { count: podCount }), highlight: Number(podCount) <= 2 },
+            {
+              label: t('pipeline.inspector.ruleR2ReqNow'),
+              value: t('pipeline.inspector.ruleR2ReqVal', { val: liveReqVal.toFixed(1) }),
+              highlight: liveReqVal > 40,
+            },
+            {
+              label: t('pipeline.inspector.ruleR2PodsNow'),
+              value: t('pipeline.inspector.ruleR2PodsVal', { count: podCount }),
+              highlight: Number(podCount) <= 4,
+            },
             { label: t('pipeline.inspector.anomalyCode'), value: 'TRAFFIC_SURGE' },
           ],
           nextStep: t('pipeline.inspector.ruleR2Next'),

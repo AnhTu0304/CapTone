@@ -311,3 +311,170 @@ def test_recommendation_agent_staircase_scale_out_vs_escalation():
         metrics=MetricPoint(cpu=84.0, ram=45.0, disk=10.0, latency=350.0, request_rate=200.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=4),
     )
     assert rec_after_two.action == "RESTART_POD"
+
+
+def test_recommendation_agent_resets_scale_fail_count_after_success():
+    """Verify #20 FAILED -> #21 SUCCESS -> #22 FAILED only counts 1 failure since latest SUCCESS."""
+    from app.agents.historical_incident_agent import HistoricalContext
+    from app.schemas.metrics import MetricPoint
+    from app.schemas.rca import ActionHistoryContext, ActionHistoryItem
+
+    agent = RecommendationAgent()
+    k8s_3pods = KubernetesData(
+        namespace="test-lab",
+        workload_name="ecommerce-store-app",
+        workload_type="Deployment",
+        desired_replicas=3,
+        available_replicas=3,
+        pod_status="Running",
+        restart_count=0,
+        all_pods=[
+            PodInfo(pod_name="eco-1", status="Running", ready=True, cpu_usage_pct=86.0, request_rate=50.0),
+            PodInfo(pod_name="eco-2", status="Running", ready=True, cpu_usage_pct=85.0, request_rate=50.0),
+            PodInfo(pod_name="eco-3", status="Running", ready=True, cpu_usage_pct=84.0, request_rate=50.0),
+        ],
+        nodes=[
+            NodeInfo(node_name="minikube-m02", status="Ready", conditions=NodeConditions(Ready=True), free_memory_bytes=6 * 1024 * 1024 * 1024),
+        ],
+    )
+    rca_traffic = RCAConclusion(
+        result=RootCauseResult(cause="CPU resource saturation", confidence=0.88, severity="HIGH", evidence_status="CONFIRMED"),
+        evidence=["RPS reached 150/s", "Latency 1004ms across 3 pods"],
+        cause_code="cpu_saturation",
+        explanation="Climbing legitimate load requires more replicas",
+    )
+
+    # Case A: Chronological history with executed_at timestamps (oldest -> newest)
+    hist_with_timestamps = ActionHistoryContext(
+        consecutive_failures=1,
+        circuit_breaker_tripped=False,
+        blocked_actions=[],
+        history=[
+            ActionHistoryItem(
+                action="SCALE_REPLICAS",
+                result="FAILED",
+                executed_at="2026-11-29T21:39:02Z",
+                failure_reason="Hậu kiểm thất bại",
+            ),
+            ActionHistoryItem(
+                action="SCALE_REPLICAS",
+                result="SUCCESS",
+                executed_at="2026-11-29T21:42:02Z",
+            ),
+            ActionHistoryItem(
+                action="SCALE_REPLICAS",
+                result="FAILED",
+                executed_at="2026-11-29T21:43:04Z",
+                failure_reason="Hậu kiểm thất bại",
+            ),
+        ],
+    )
+    rec_chrono = agent.recommend(
+        conclusion=rca_traffic,
+        kubernetes=k8s_3pods,
+        historical=HistoricalContext(),
+        previous_action="SCALE_REPLICAS",
+        previous_action_result="FAILED",
+        action_history=hist_with_timestamps,
+        metrics=MetricPoint(cpu=86.0, ram=38.0, disk=12.0, latency=1004.0, request_rate=150.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=3),
+    )
+    assert rec_chrono.action == "SCALE_REPLICAS"
+    assert rec_chrono.action_parameters.target_replicas >= 4
+
+    # Case B: Newest-first history without executed_at timestamps
+    hist_newest_first = ActionHistoryContext(
+        consecutive_failures=1,
+        circuit_breaker_tripped=False,
+        blocked_actions=[],
+        history=[
+            ActionHistoryItem(action="SCALE_REPLICAS", result="FAILED", failure_reason="Hậu kiểm thất bại"),
+            ActionHistoryItem(action="SCALE_REPLICAS", result="SUCCESS"),
+            ActionHistoryItem(action="SCALE_REPLICAS", result="FAILED", failure_reason="Hậu kiểm thất bại"),
+        ],
+    )
+    rec_newest = agent.recommend(
+        conclusion=rca_traffic,
+        kubernetes=k8s_3pods,
+        historical=HistoricalContext(),
+        previous_action="SCALE_REPLICAS",
+        previous_action_result="FAILED",
+        action_history=hist_newest_first,
+        metrics=MetricPoint(cpu=86.0, ram=38.0, disk=12.0, latency=1004.0, request_rate=150.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=3),
+    )
+    assert rec_newest.action == "SCALE_REPLICAS"
+    assert rec_newest.action_parameters.target_replicas >= 4
+
+
+def test_recommendation_agent_burst_scales_plus_two_under_severe_surge():
+    """Verify severe traffic+latency surge burst-scales +2 (2 -> 4) while moderate surge keeps +1 (2 -> 3)."""
+    from app.agents.historical_incident_agent import HistoricalContext
+    from app.schemas.metrics import MetricPoint
+
+    agent = RecommendationAgent()
+    k8s_2pods = KubernetesData(
+        namespace="test-lab",
+        workload_name="ecommerce-store-app",
+        workload_type="Deployment",
+        desired_replicas=2,
+        available_replicas=2,
+        pod_status="Running",
+        restart_count=0,
+        all_pods=[
+            PodInfo(pod_name="eco-1", status="Running", ready=True, cpu_usage_pct=70.0, latency_ms=1200.0, request_rate=75.0),
+            PodInfo(pod_name="eco-2", status="Running", ready=True, cpu_usage_pct=68.0, latency_ms=1180.0, request_rate=75.0),
+        ],
+        nodes=[
+            NodeInfo(node_name="minikube-m02", status="Ready", conditions=NodeConditions(Ready=True), free_memory_bytes=6 * 1024 * 1024 * 1024),
+        ],
+    )
+    rca_traffic = RCAConclusion(
+        result=RootCauseResult(cause="Traffic overload", confidence=0.90, severity="HIGH", evidence_status="CONFIRMED"),
+        evidence=["RPS reached 150/s", "Latency 1200ms on 2 pods"],
+        cause_code="traffic_overload",
+        explanation="Sudden traffic surge needs rapid burst scaling",
+    )
+
+    rec_burst = agent.recommend(
+        conclusion=rca_traffic,
+        kubernetes=k8s_2pods,
+        historical=HistoricalContext(),
+        metrics=MetricPoint(cpu=70.0, ram=38.0, disk=12.0, latency=1200.0, request_rate=150.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=2),
+    )
+    assert rec_burst.action == "SCALE_REPLICAS"
+    assert rec_burst.action_parameters.target_replicas == 4
+    assert "tăng nhanh +2 bản sao" in rec_burst.reason
+
+    # Tight node memory (fits 1 new pod, not 2) falls back safely to +1 (2 -> 3) even under severe surge
+    k8s_2pods_tight = k8s_2pods.model_copy(
+        update={
+            "nodes": [
+                NodeInfo(node_name="minikube-m02", status="Ready", conditions=NodeConditions(Ready=True), free_memory_bytes=350 * 1024 * 1024),
+            ]
+        }
+    )
+    rec_tight = agent.recommend(
+        conclusion=rca_traffic,
+        kubernetes=k8s_2pods_tight,
+        historical=HistoricalContext(),
+        metrics=MetricPoint(cpu=70.0, ram=38.0, disk=12.0, latency=1200.0, request_rate=150.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=2),
+    )
+    assert rec_tight.action == "SCALE_REPLICAS"
+    assert rec_tight.action_parameters.target_replicas == 3
+
+    # Moderate latency (350ms < 600ms) keeps conservative +1 scale step (2 -> 3)
+    k8s_2pods_mod = k8s_2pods.model_copy(
+        update={
+            "all_pods": [
+                PodInfo(pod_name="eco-1", status="Running", ready=True, cpu_usage_pct=84.0, latency_ms=350.0, request_rate=70.0),
+                PodInfo(pod_name="eco-2", status="Running", ready=True, cpu_usage_pct=83.0, latency_ms=340.0, request_rate=70.0),
+            ]
+        }
+    )
+    rec_moderate = agent.recommend(
+        conclusion=rca_traffic,
+        kubernetes=k8s_2pods_mod,
+        historical=HistoricalContext(),
+        metrics=MetricPoint(cpu=84.0, ram=38.0, disk=12.0, latency=350.0, request_rate=140.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=2),
+    )
+    assert rec_moderate.action == "SCALE_REPLICAS"
+    assert rec_moderate.action_parameters.target_replicas == 3

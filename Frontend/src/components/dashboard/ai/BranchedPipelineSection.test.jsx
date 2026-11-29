@@ -705,4 +705,68 @@ describe('Diagram 2 Branched Pipeline Architecture (Full 01->03 + 4 Agents -> 16
       /#CBD5E1|rgb\(203, 213, 225\)/i
     );
   });
+
+  test('synchronizes Rule Engine R1 & R2 thresholds with backend RuleEngineService', () => {
+    const buildSummaries = ({ cpu, latency, requestRate }) => [
+      { key: 'cpu', latest: String(cpu), avg: String(cpu), max: String(cpu) },
+      { key: 'ram', latest: '36.6', avg: '36.6', max: '36.6' },
+      { key: 'disk', latest: '12.0', avg: '12.0', max: '12.0' },
+      { key: 'latency', latest: String(latency), avg: String(latency), max: String(latency) },
+      { key: 'request_rate', latest: String(requestRate), avg: String(requestRate), max: String(requestRate) },
+      { key: 'http_5xx_rate', latest: '0.0', avg: '0.0', max: '0.0' },
+      { key: 'pod_restart_count', latest: '0', avg: '0', max: '0' },
+      { key: 'replica_count', latest: '2', avg: '2', max: '2' },
+    ];
+
+    // Case 1: 85 r/s & 2 pods (R2 fires even at req/s > 40 & <= 4 pods), while 5% CPU keeps R1 safe
+    const { rerender } = render(
+      <AIPipelineFlowCanvas
+        selectedService="ecommerce-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={2}
+        seriesSummaries={buildSummaries({ cpu: 5, latency: 1826, requestRate: 85 })}
+      />
+    );
+    expect(screen.getByText(/1\/6 Luật Vi Phạm/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('switch-diagram-2'));
+    fireEvent.click(screen.getByTestId('d2-toggle-all-btn'));
+    expect(screen.getByTestId('d2-rule-R2').style.border).toMatch(/#EF4444|rgb\(239, 68, 68\)/i);
+    expect(screen.getByTestId('d2-rule-R1').style.border).toMatch(/#FED7AA|rgb\(254, 215, 170\)/i);
+
+    // Case 2: CPU 45% (>35%) & Latency 300ms (>250ms) triggers R1, low RPS (15) keeps R2 safe
+    fireEvent.click(screen.getByTestId('switch-diagram-1'));
+    rerender(
+      <AIPipelineFlowCanvas
+        selectedService="ecommerce-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={2}
+        seriesSummaries={buildSummaries({ cpu: 45, latency: 300, requestRate: 15 })}
+      />
+    );
+    expect(screen.getByText(/1\/6 Luật Vi Phạm/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('switch-diagram-2'));
+    expect(screen.getByTestId('d2-rule-R1').style.border).toMatch(/#EF4444|rgb\(239, 68, 68\)/i);
+    expect(screen.getByTestId('d2-rule-R2').style.border).toMatch(/#FED7AA|rgb\(254, 215, 170\)/i);
+
+    // Case 3: Clean metrics keep 0/6 safe
+    fireEvent.click(screen.getByTestId('switch-diagram-1'));
+    rerender(
+      <AIPipelineFlowCanvas
+        selectedService="ecommerce-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={2}
+        seriesSummaries={buildSummaries({ cpu: 20, latency: 120, requestRate: 15 })}
+      />
+    );
+    expect(screen.getByText(/0\/6 Luật Vi Phạm \(An toàn\)/i)).toBeInTheDocument();
+  });
 });

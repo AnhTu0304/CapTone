@@ -351,6 +351,7 @@ class TwoTierScalingEngine:
         max_replicas: int = 5,
         requested_cpu_milli: float | None = None,
         requested_memory_bytes: int | None = None,
+        service_metrics: Any | None = None,
     ) -> TwoTierScalingResult:
         pod_assessment = self.pod_analyzer.analyze(pods)
         node_assessment = self.node_validator.validate(
@@ -414,12 +415,48 @@ class TwoTierScalingEngine:
 
         # CASE 4: TIER 2 - Check Node Capacity when scaling is truly needed
         if node_assessment.can_fit_new_pod:
-            new_rep = min(max_replicas, base_rep + 1)
+            pod_latencies = [
+                float(getattr(p, "latency_ms", 0.0) or 0.0)
+                for p in pods
+                if getattr(p, "latency_ms", None) is not None
+            ]
+            max_pod_lat = max(pod_latencies) if pod_latencies else 0.0
+            svc_lat = float(getattr(service_metrics, "latency", 0.0) or 0.0) if service_metrics else 0.0
+            effective_latency_ms = max(max_pod_lat, svc_lat)
+
+            pod_rps_total = sum(float(getattr(p, "request_rate", 0.0) or 0.0) for p in pods)
+            svc_rps = float(getattr(service_metrics, "request_rate", 0.0) or 0.0) if service_metrics else 0.0
+            effective_total_rps = max(pod_rps_total, svc_rps)
+
+            svc_cpu = float(getattr(service_metrics, "cpu", 0.0) or 0.0) if service_metrics else 0.0
+            effective_cpu_pct = max(pod_assessment.avg_cpu_pct, svc_cpu)
+
+            is_severe_surge = (
+                base_rep <= max_replicas - 2
+                and (
+                    (effective_latency_ms >= 600.0 and (effective_cpu_pct >= 65.0 or effective_total_rps >= 80.0))
+                    or (effective_cpu_pct >= 88.0 and effective_latency_ms >= 450.0)
+                )
+            )
+            step = 1
+            if is_severe_surge:
+                per_pod_cpu = requested_cpu_milli or self.node_validator.min_cpu_milli_required
+                per_pod_mem = requested_memory_bytes or self.node_validator.min_memory_bytes_required
+                two_pod_node_assessment = self.node_validator.validate(
+                    nodes,
+                    requested_cpu_milli=per_pod_cpu * 2,
+                    requested_memory_bytes=per_pod_mem * 2,
+                )
+                if two_pod_node_assessment.can_fit_new_pod:
+                    step = 2
+
+            new_rep = min(max_replicas, base_rep + step)
+            surge_note = " (tải tăng đột biến, tăng nhanh +2 bản sao)" if step == 2 else ""
             reason = (
                 f"Đã đánh giá 2 lớp năng lực: Toàn bộ {pod_assessment.ready_count} Pod hiện có đều đã chạm ngưỡng năng lực "
                 f"(Trung bình {pod_assessment.avg_cpu_pct:.1f}% CPU). "
                 f"{node_assessment.reason} "
-                f"Đề xuất Scale Up từ {base_rep} lên {new_rep} replicas để đảm bảo thông lượng và hạ độ trễ dịch vụ."
+                f"Đề xuất Scale Up từ {base_rep} lên {new_rep} replicas{surge_note} để đảm bảo thông lượng và hạ độ trễ dịch vụ."
             )
             return TwoTierScalingResult(
                 decision="SCALE_UP_APPROVED",
