@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "ad1ce2e0-c087-4f09-8a4c-7b4aa75de62a",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "D:\\AISelfHealing\\.archify\\architecture-aegisai-system-context-20261129-181700\\candidate.json",
+  "output": "D:\\AISelfHealing\\.archify\\architecture-aegisai-system-context-20261129-181700\\aegisai-system-context.html",
+  "specification": {
+    "sha256": "5b8cd62e503099ebf6533f62056fb075a348afa5f5a136058ec4751d543d925b",
+    "bytes": 5095
+  },
+  "artifact": {
+    "sha256": "0970d81affc50ccd6086e8e38a87e7d529ab2cf234f22827cc4ebb974176adad",
+    "bytes": 953266
+  }
+}

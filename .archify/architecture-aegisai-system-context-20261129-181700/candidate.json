@@ -1,0 +1,189 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Figure 1: AegisAI System Context Diagram (User Story ver3.2)",
+    "output": ".archify/architecture-aegisai-system-context-20261129-181700/aegisai-system-context.html",
+    "quality_profile": "showcase"
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "guest_actor",
+      "type": "external",
+      "label": "Guest",
+      "sublabel": "Register, Verify Email, Login/2FA, OAuth",
+      "tag": "Unauthenticated"
+    },
+    {
+      "id": "sme_owner",
+      "type": "external",
+      "label": "SME Owner",
+      "sublabel": "Org, Members, Clusters & HITL Approval",
+      "tag": "HITL_APPROVE"
+    },
+    {
+      "id": "platform_admin",
+      "type": "external",
+      "label": "Admin (Platform)",
+      "sublabel": "Users, RBAC, Orgs, Global Agents & Audit",
+      "tag": "Admin (/admin)"
+    },
+    {
+      "id": "devops_viewer",
+      "type": "external",
+      "label": "DevOps & Viewer",
+      "sublabel": "Monitoring, Rules, Healing, Chaos & Read-Only",
+      "tag": "Org Roles"
+    },
+    {
+      "id": "aegis_core",
+      "type": "backend",
+      "label": "AegisAI Core Platform",
+      "sublabel": "Control Plane, 12x8 GRU AI, RCA & HITL",
+      "tag": "System Boundary",
+      "emphasis": true
+    },
+    {
+      "id": "cloudflare_waf",
+      "type": "security",
+      "label": "Cloudflare Edge",
+      "sublabel": "WAF, DDoS, SSL & Auth Rate Limiting",
+      "tag": "Edge Security"
+    },
+    {
+      "id": "resend_oauth",
+      "type": "cloud",
+      "label": "Resend & Google OAuth",
+      "sublabel": "OTP, Invites, Alerts & OAuth2 SSO Verify",
+      "tag": "External Cloud"
+    },
+    {
+      "id": "slack_pd",
+      "type": "cloud",
+      "label": "Slack & PagerDuty",
+      "sublabel": "Critical Incident & Alert Webhooks",
+      "tag": "On-Call Channels"
+    },
+    {
+      "id": "edge_agent",
+      "type": "messagebus",
+      "label": "Kubernetes Edge Agent",
+      "sublabel": "Python 3.11 Pod (WSS + 10s Heartbeat)",
+      "tag": "selfheal-agent"
+    },
+    {
+      "id": "k8s_cluster",
+      "type": "cloud",
+      "label": "SME Kubernetes Cluster",
+      "sublabel": "K8s API (:6443), Nodes, Pods & Chaos",
+      "tag": "Target K8s"
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "User Actors (User Story ver3.2)",
+      "wraps": [
+        "guest_actor",
+        "sme_owner",
+        "platform_admin",
+        "devops_viewer"
+      ]
+    },
+    {
+      "kind": "security-group",
+      "label": "External Cloud Services & Target K8s Edge",
+      "wraps": [
+        "cloudflare_waf",
+        "resend_oauth",
+        "slack_pd",
+        "edge_agent",
+        "k8s_cluster"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "guest-core",
+      "from": "guest_actor",
+      "to": "aegis_core",
+      "label": "Auth, 2FA, OAuth & Reset",
+      "variant": "security"
+    },
+    {
+      "id": "owner-core",
+      "from": "sme_owner",
+      "to": "aegis_core",
+      "label": "Org, HITL Approve & SLA",
+      "variant": "emphasis"
+    },
+    {
+      "id": "admin-core",
+      "from": "platform_admin",
+      "to": "aegis_core",
+      "label": "Governance, RBAC & Audit",
+      "variant": "security"
+    },
+    {
+      "id": "devops-core",
+      "from": "devops_viewer",
+      "to": "aegis_core",
+      "label": "Monitoring, Healing & Chaos",
+      "variant": "emphasis"
+    },
+    {
+      "id": "core-cf",
+      "from": "aegis_core",
+      "to": "cloudflare_waf",
+      "label": "WAF & Filtered HTTPS/WSS",
+      "variant": "security"
+    },
+    {
+      "id": "core-resend",
+      "from": "aegis_core",
+      "to": "resend_oauth",
+      "label": "Resend Email & OAuth2 SSO"
+    },
+    {
+      "id": "core-slack",
+      "from": "aegis_core",
+      "to": "slack_pd",
+      "label": "Incident Alert Webhooks"
+    },
+    {
+      "id": "core-agent",
+      "from": "aegis_core",
+      "to": "edge_agent",
+      "label": "WSS Telemetry & Healing Cmd",
+      "variant": "emphasis"
+    },
+    {
+      "id": "agent-k8s",
+      "from": "edge_agent",
+      "to": "k8s_cluster",
+      "label": "K8s API :6443 Collect & Heal",
+      "variant": "emphasis"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "5 Actors Aligned with User Story ver3.2",
+      "items": [
+        "Guest handles Register, Verify Email, Login/2FA, Google OAuth 2.0, and Forgot/Reset Password",
+        "SME Owner manages Orgs, Members, Clusters, HITL Approvals, and SLA Reports; Admin oversees global RBAC, Orgs, Agents, and Audit; DevOps operates Monitoring, Rules, Self-Healing, and Chaos; Viewer has Read-Only access"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "Consolidated Single-Line Flows",
+      "items": [
+        "Each actor and external system connects via one clean consolidated channel to avoid parallel-arrow clutter",
+        "Cloudflare Edge protects WAF/Rate Limits; Resend & Google OAuth handle email and SSO; Slack & PagerDuty receive critical alerts; Python Edge Agent bridges K8s API (:6443) over WSS"
+      ]
+    }
+  ]
+}

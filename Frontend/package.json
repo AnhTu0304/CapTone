@@ -25,6 +25,7 @@
     "start": "react-scripts start",
     "build": "react-scripts build",
     "test": "react-scripts test",
+    "test:ci": "react-scripts test --watchAll=false src/pages/Dashboard/Settings/SettingsPage.test.jsx src/pages/Dashboard/Monitoring/LogsPage.mobile.test.jsx src/pages/Dashboard/Notifications/NotificationsMobileAndClick.test.jsx src/pages/Dashboard/Overview/OverviewKpiToggle.test.jsx src/pages/Dashboard/Overview/OverviewPredictionSync.test.jsx src/pages/Dashboard/Overview/OverviewKpiStability.test.jsx src/components/dashboard/ai/BranchedPipelineSection.test.jsx src/components/dashboard/NodeMetricsFlowCanvas.mobile.test.jsx src/components/dashboard/ai/AIPipelineFlowCanvas.mobile.test.jsx src/i18n/i18nPortalDashboard.test.jsx",
     "eject": "react-scripts eject"
   },
   "eslintConfig": {

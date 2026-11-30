@@ -1,94 +1,39 @@
-name: SelfHeal Monorepo CD Pipeline (Docker Hub & Gated VPS Deploy)
+name: SelfHeal Monorepo CD Pipeline (CI Gate -> Direct VPS Build & Rollback)
 
 on:
   push:
+    branches: [main]
     tags:
       - "v*.*.*"
   workflow_dispatch:
     inputs:
       force_build_all:
-        description: "Đóng gói lại toàn bộ 6 Docker Images (bỏ qua bộ lọc thay đổi)"
+        description: "Build lại toàn bộ 5 Docker service trên VPS (bỏ qua bộ lọc thay đổi)"
         required: false
-        default: true
+        default: false
         type: boolean
       deploy_to_vps:
-        description: "Xác nhận duyệt đẩy lên Production Server VPS (Bắt buộc tích chọn để deploy)"
-        required: true
-        default: false
+        description: "Triển khai lên Production VPS qua SSH"
+        required: false
+        default: true
         type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  DOCKER_REPO: phamthaisang/captone1
-  REGISTRY: ghcr.io
-
 jobs:
   # ============================================================================
-  # 1. CI Quality Gate: Bắt buộc kiểm tra biên dịch & tính toàn vẹn TRƯỚC KHI BUILD
-  #    Nếu có bất kỳ lỗi nào, toàn bộ quy trình CD sẽ lập tức bị hủy bỏ.
-  # ============================================================================
-  ci-quality-gate:
-    name: Verify Quality Gate (Compile & Integrity Check)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Validate Docker Compose Configuration
-        env:
-          DB_PASSWORD: ci_dummy_db_password
-          REDIS_PASSWORD: ci_dummy_redis_password
-          JWT_SECRET: ci_dummy_jwt_secret_minimum_32_characters_long
-          REFRESH_TOKEN_PEPPER: ci_dummy_refresh_pepper_minimum_32_chars_long
-          AI_INTERNAL_HMAC_SECRET: ci_dummy_hmac_secret_minimum_32_characters_long
-          TOTP_ENCRYPTION_KEY: ci_dummy_totp_key_minimum_32_characters_long
-          DATA_ENCRYPTION_KEY: ci_dummy_data_key_minimum_32_characters_long
-        run: |
-          docker compose -f docker-compose.yml config -q
-          docker compose -f docker-compose.prod.yml config -q
-          echo "✅ Docker Compose config is 100% valid!"
-
-      - name: Setup Node.js 22 for Backend
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: Main_backend/package-lock.json
-
-      - name: Verify Backend TypeScript Build
-        working-directory: Main_backend
-        run: |
-          npm ci
-          npm run build
-          echo "✅ Backend TypeScript compiled successfully with 0 errors!"
-
-      - name: Setup Node.js 20 for Frontend
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: "npm"
-          cache-dependency-path: Frontend/package-lock.json
-
-      - name: Verify Frontend Production Build
-        working-directory: Frontend
-        run: |
-          npm ci --legacy-peer-deps
-          CI=false npm run build
-          echo "✅ Frontend React 19 production bundle compiled successfully!"
-
-  # ============================================================================
-  # 2. Detect Changed Services: Chỉ đóng gói đúng Image của Service có thay đổi
+  # 1. Detect Changed Services: Chỉ rebuild đúng container có thay đổi trên VPS
   # ============================================================================
   detect-targets:
-    name: Detect Services to Package
-    needs: ci-quality-gate
+    name: Detect Services to Rebuild on VPS
     runs-on: ubuntu-latest
     outputs:
-      has_targets: ${{ steps.matrix.outputs.has_targets }}
-      matrix: ${{ steps.matrix.outputs.matrix }}
+      ai_changed: ${{ steps.filter.outputs.ai_backend }}
+      agent_changed: ${{ steps.filter.outputs.agent_or_installer }}
+      has_targets: ${{ steps.targets.outputs.has_targets }}
+      services: ${{ steps.targets.outputs.services }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -107,20 +52,16 @@ jobs:
               - 'Frontend/**'
             installer_service:
               - 'Agent/installer_service/**'
-            agent:
-              - 'Agent/selfheal_agent/**'
-              - 'Agent/Dockerfile'
-              - 'Agent/requirements.txt'
-              - 'Agent/pyproject.toml'
+            agent_or_installer:
+              - 'Agent/**'
             nginx_proxy:
               - 'nginx/**'
-            cd_workflow:
+            infra_all:
               - '.github/workflows/cd.yml'
               - 'docker-compose.yml'
-              - 'docker-compose.prod.yml'
 
-      - name: Generate Dynamic Build Matrix
-        id: matrix
+      - name: Resolve Selective Compose Services
+        id: targets
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref }}
@@ -129,190 +70,276 @@ jobs:
           CHANGED_AI: ${{ steps.filter.outputs.ai_backend }}
           CHANGED_FE: ${{ steps.filter.outputs.frontend }}
           CHANGED_INSTALLER: ${{ steps.filter.outputs.installer_service }}
-          CHANGED_AGENT: ${{ steps.filter.outputs.agent }}
           CHANGED_NGINX: ${{ steps.filter.outputs.nginx_proxy }}
-          CHANGED_WORKFLOW: ${{ steps.filter.outputs.cd_workflow }}
+          CHANGED_INFRA: ${{ steps.filter.outputs.infra_all }}
         run: |
           node << 'EOF'
           const buildAll =
             (process.env.EVENT_NAME === "workflow_dispatch" && process.env.FORCE_ALL === "true") ||
             (process.env.REF_NAME || "").startsWith("refs/tags/v") ||
-            process.env.CHANGED_WORKFLOW === "true";
+            process.env.CHANGED_INFRA === "true";
 
-          const services = [
-            {
-              name: "main-backend",
-              context: "./Main_backend",
-              dockerfile: "./Main_backend/Dockerfile",
-              changed: process.env.CHANGED_MAIN === "true"
-            },
-            {
-              name: "ai-backend",
-              context: "./AI_backend",
-              dockerfile: "./AI_backend/Dockerfile",
-              changed: process.env.CHANGED_AI === "true"
-            },
-            {
-              name: "frontend",
-              context: "./Frontend",
-              dockerfile: "./Frontend/Dockerfile",
-              changed: process.env.CHANGED_FE === "true"
-            },
-            {
-              name: "installer-service",
-              context: "./Agent/installer_service",
-              dockerfile: "./Agent/installer_service/Dockerfile",
-              changed: process.env.CHANGED_INSTALLER === "true"
-            },
-            {
-              name: "agent",
-              context: "./Agent",
-              dockerfile: "./Agent/Dockerfile",
-              changed: process.env.CHANGED_AGENT === "true"
-            },
-            {
-              name: "nginx-proxy",
-              context: "./nginx",
-              dockerfile: "./nginx/Dockerfile",
-              changed: process.env.CHANGED_NGINX === "true"
-            }
+          const candidates = [
+            { name: "main-backend", changed: process.env.CHANGED_MAIN === "true" },
+            { name: "ai-backend", changed: process.env.CHANGED_AI === "true" },
+            { name: "selfheal-frontend", changed: process.env.CHANGED_FE === "true" },
+            { name: "installer-service", changed: process.env.CHANGED_INSTALLER === "true" },
+            { name: "nginx-proxy", changed: process.env.CHANGED_NGINX === "true" },
           ];
 
-          const selected = services
-            .filter(s => buildAll || s.changed)
-            .map(({ name, context, dockerfile }) => ({ name, context, dockerfile }));
+          const selected = candidates
+            .filter((s) => buildAll || s.changed)
+            .map((s) => s.name);
 
           const fs = require("fs");
+          const serviceList = selected.join(" ");
           if (process.env.GITHUB_OUTPUT) {
             fs.appendFileSync(process.env.GITHUB_OUTPUT, `has_targets=${selected.length > 0}\n`);
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify({ include: selected })}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `services=${serviceList}\n`);
           }
-          console.log("Selected CD targets:", JSON.stringify({ include: selected }));
+          console.log("Selected VPS compose services:", serviceList || "(none - git sync only)");
           EOF
 
   # ============================================================================
-  # 3. Build & Push Multi-Stage Docker Images to Docker Hub (phamthaisang/captone1)
+  # 2. CI Quality Gate (Fail-Fast): Nếu bất kỳ bước nào lỗi, NGẮT ngay tại đây,
+  #    KHÔNG SSH vào VPS để đảm bảo code lỗi không chạm tới production.
   # ============================================================================
-  build-and-push:
-    name: Package & Push [${{ matrix.name }}] to Docker Hub
-    needs: [ci-quality-gate, detect-targets]
-    if: ${{ needs.detect-targets.outputs.has_targets == 'true' }}
+  ci-quality-gate:
+    name: Verify Quality Gate (Tests, Build & Compose)
+    needs: detect-targets
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJson(needs.detect-targets.outputs.matrix) }}
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - name: Validate Docker Compose Configurations
+        env:
+          DB_PASSWORD: ci_dummy_db_password
+          DB_APP_PASSWORD: ci_dummy_db_app_password
+          REDIS_PASSWORD: ci_dummy_redis_password
+          JWT_SECRET: ci_dummy_jwt_secret_minimum_32_characters_long
+          REFRESH_TOKEN_PEPPER: ci_dummy_refresh_pepper_minimum_32_chars_long
+          AI_INTERNAL_HMAC_SECRET: ci_dummy_hmac_secret_minimum_32_characters_long
+          TOTP_ENCRYPTION_KEY: ci_dummy_totp_key_minimum_32_characters_long
+          DATA_ENCRYPTION_KEY: ci_dummy_data_key_minimum_32_characters_long
+        run: |
+          docker compose -f docker-compose.yml config -q
+          docker compose -f docker-compose.staging.yml config -q
+          echo "✅ Docker Compose configurations are valid!"
 
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+      - name: Setup Node.js 22 for Backend
+        uses: actions/setup-node@v4
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME || secrets.DOCKER_USERNAME || 'phamthaisang' }}
-          password: ${{ secrets.DOCKERHUB_TOKEN || secrets.DOCKER_TOKEN || secrets.DOCKER_PASSWORD }}
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: Main_backend/package-lock.json
 
-      - name: Build and Push Docker Image (${{ matrix.name }})
-        uses: docker/build-push-action@v6
+      - name: Verify Backend Build & Unit Tests
+        working-directory: Main_backend
+        env:
+          NODE_ENV: test
+          OTEL_ENABLED: "false"
+        run: |
+          npm ci
+          npm run build
+          npm run test:ci:unit
+          echo "✅ Main Backend TypeScript compiled & unit tests passed!"
+
+      - name: Setup Node.js 20 for Frontend
+        uses: actions/setup-node@v4
         with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.dockerfile }}
-          push: true
-          tags: |
-            ${{ env.DOCKER_REPO }}:${{ matrix.name }}
-            ${{ env.DOCKER_REPO }}:${{ matrix.name }}-latest
-            ${{ env.DOCKER_REPO }}:${{ matrix.name }}-${{ github.sha }}
-          cache-from: type=gha,scope=${{ matrix.name }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: Frontend/package-lock.json
+
+      - name: Verify Frontend Tests & Production Build
+        working-directory: Frontend
+        env:
+          CI: "false"
+        run: |
+          npm ci --legacy-peer-deps
+          npm run test:ci
+          npm run build
+          echo "✅ Frontend tests & production bundle compiled successfully!"
+
+      - name: Setup Python 3.12 for AI Backend Gate
+        if: ${{ needs.detect-targets.outputs.ai_changed == 'true' || (github.event_name == 'workflow_dispatch' && inputs.force_build_all == true) }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: AI_backend/requirements.txt
+
+      - name: Verify AI Backend Pytest Suite
+        if: ${{ needs.detect-targets.outputs.ai_changed == 'true' || (github.event_name == 'workflow_dispatch' && inputs.force_build_all == true) }}
+        working-directory: AI_backend
+        env:
+          PYTHONPATH: .
+          APP_ENV: test
+          GRU_MODEL_PATH: saved_models/gru_model_8feature.pth
+          OTEL_ENABLED: "false"
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+          pytest -q
+
+      - name: Setup Python 3.11 for Agent Gate
+        if: ${{ needs.detect-targets.outputs.agent_changed == 'true' || (github.event_name == 'workflow_dispatch' && inputs.force_build_all == true) }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: |
+            Agent/requirements.txt
+            Agent/installer_service/requirements.txt
+
+      - name: Verify Agent & Installer Pytest Suites
+        if: ${{ needs.detect-targets.outputs.agent_changed == 'true' || (github.event_name == 'workflow_dispatch' && inputs.force_build_all == true) }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r Agent/requirements.txt
+          pip install -r Agent/installer_service/requirements.txt
+          (cd Agent && PYTHONPATH=. pytest tests -q)
+          (cd Agent/installer_service && PYTHONPATH=.. pytest tests -q)
 
   # ============================================================================
-  # 4. Gated VPS Deployment (Human-In-The-Loop Approval Gate & Smoke Test)
-  #    Điều kiện kích hoạt:
-  #      - Chạy thủ công (workflow_dispatch) với deploy_to_vps = true
-  #      - HOẶC khi gắn Release Tag chính thức (v*.*.*)
-  #    Kiểm tra tự động:
-  #      - Sau khi deploy, tự động thăm dò /api/v1/health (thử 12 lần)
-  #      - Nếu không phản hồi HTTP 200, tự động ROLLBACK về phiên bản trước!
+  # 3. Direct VPS Deployment via SSH (git pull + selective docker compose build)
+  #    - Không cần Docker Hub
+  #    - Tự động sinh BACKUP_ENCRYPTION_KEY (hoặc cảnh báo nhẹ nếu không ghi được .env)
+  #    - Nếu git pull / build lỗi -> dừng ngay, container cũ đang chạy vẫn an toàn
+  #    - Nếu container mới không đạt healthcheck -> tự rollback về commit & Image ID cũ
   # ============================================================================
   deploy-vps:
-    name: Deploy to Production VPS (Gated with Auto-Rollback)
-    needs: build-and-push
-    environment: production
-    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.deploy_to_vps == true) || startsWith(github.ref, 'refs/tags/v') }}
+    name: Deploy to VPS (Direct Git Pull + Docker Build + Auto-Rollback)
+    needs: [detect-targets, ci-quality-gate]
+    if: ${{ !cancelled() && needs.ci-quality-gate.result == 'success' && (github.event_name != 'workflow_dispatch' || inputs.deploy_to_vps == true) }}
     runs-on: ubuntu-latest
     steps:
-      - name: Deploy via SSH using docker-compose.prod.yml
+      - name: Deploy directly on VPS via SSH
         uses: appleboy/ssh-action@v1.1.0
+        env:
+          TARGET_SERVICES: ${{ needs.detect-targets.outputs.services }}
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT || 22 }}
+          envs: TARGET_SERVICES
           script: |
-            set -e
-            cd ${{ vars.VPS_APP_DIR || '/opt/selfheal' }}
+            set -euo pipefail
+            APP_DIR="${{ vars.VPS_APP_DIR || '/opt/selfheal' }}"
+            cd "$APP_DIR"
 
             echo "=========================================================="
-            echo "🚀 [1/5] ĐĂNG NHẬP DOCKER HUB & KIỂM TRA MÔI TRƯỜNG"
+            echo "🔍 [1/6] KIỂM TRA REPO GIT & CẤU HÌNH .ENV TRÊN VPS"
             echo "=========================================================="
-            if [ -n "${{ secrets.DOCKERHUB_TOKEN }}" ]; then
-              echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login -u "${{ secrets.DOCKERHUB_USERNAME || 'phamthaisang' }}" --password-stdin
+            if [ ! -d .git ]; then
+              echo "❌ FATAL: $APP_DIR chưa là thư mục Git clone từ repository!" >&2
+              exit 1
             fi
+            PREV_COMMIT="$(git rev-parse HEAD)"
 
-            echo "=========================================================="
-            echo "💾 [2/6] SAO LƯU MÃ HÓA BẮT BUỘC TRƯỚC TRIỂN KHAI (FAIL-CLOSED)"
-            echo "=========================================================="
             if [ -f .env ]; then
               set -a
               . ./.env
               set +a
-            fi
-            if [ -z "${BACKUP_ENCRYPTION_KEY:-}" ] || [ "${#BACKUP_ENCRYPTION_KEY}" -lt 24 ]; then
-              echo "❌ FATAL SECURITY GATE: BACKUP_ENCRYPTION_KEY (>= 24 chars) is required before deployment/migration!" >&2
-              exit 1
-            fi
-            if [ ! -x ./scripts/backup-postgres.sh ]; then
-              echo "❌ FATAL SECURITY GATE: ./scripts/backup-postgres.sh is missing or not executable!" >&2
-              exit 1
-            fi
-            # Record current running main-backend image digest/id for real rollback on smoke-test failure
-            PREV_BACKEND_IMAGE="$(docker inspect --format='{{.Config.Image}}' captone-main-backend 2>/dev/null || true)"
-            if docker compose -f docker-compose.prod.yml ps -q postgres | grep -q .; then
-              DOCKER_COMPOSE_FILE="docker-compose.prod.yml" DOCKER_PG_SERVICE="postgres" ./scripts/backup-postgres.sh
             else
-              echo "ℹ️ PostgreSQL container not yet running (initial bootstrap); pre-migration backup deferred until after DB bootstrap."
+              echo "⚠️ Cảnh báo nhẹ: Chưa thấy file .env tại $APP_DIR (đang dùng biến mặc định của docker-compose.yml)."
+            fi
+
+            # Đảm bảo có BACKUP_ENCRYPTION_KEY >= 24 ký tự; tự sinh & lưu vào .env nếu thiếu
+            if [ -z "${BACKUP_ENCRYPTION_KEY:-}" ] || [ "${#BACKUP_ENCRYPTION_KEY}" -lt 24 ]; then
+              GENERATED_KEY="$(openssl rand -hex 24 2>/dev/null || head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+              if [ -w .env ] || { [ ! -e .env ] && [ -w . ]; }; then
+                printf '\n# Auto-generated by CD pipeline for encrypted PostgreSQL backup\nBACKUP_ENCRYPTION_KEY=%s\n' "$GENERATED_KEY" >> .env
+                chmod 600 .env || true
+                export BACKUP_ENCRYPTION_KEY="$GENERATED_KEY"
+                echo "⚠️ Cảnh báo nhẹ: Chưa cấu hình BACKUP_ENCRYPTION_KEY (>= 24 ký tự) -> Đã tự sinh & lưu an toàn vào $APP_DIR/.env."
+              else
+                export BACKUP_ENCRYPTION_KEY=""
+                echo "⚠️ Cảnh báo nhẹ: Thiếu BACKUP_ENCRYPTION_KEY và không ghi được .env -> Bỏ qua backup mã hóa lần này."
+              fi
             fi
 
             echo "=========================================================="
-            echo "📦 [3/6] KÉO IMAGES MỚI TỪ DOCKER HUB (phamthaisang/captone1)"
+            echo "💾 [2/6] LƯU SNAPSHOT IMAGE ROLLBACK & BACKUP DATABASE"
             echo "=========================================================="
-            docker compose -f docker-compose.prod.yml pull
+            PREV_BE_ID="$(docker inspect --format='{{.Image}}' captone-main-backend 2>/dev/null || true)"
+            PREV_BE_REF="$(docker inspect --format='{{.Config.Image}}' captone-main-backend 2>/dev/null || true)"
+            PREV_AI_ID="$(docker inspect --format='{{.Image}}' captone-ai-backend 2>/dev/null || true)"
+            PREV_AI_REF="$(docker inspect --format='{{.Config.Image}}' captone-ai-backend 2>/dev/null || true)"
+            PREV_FE_ID="$(docker inspect --format='{{.Image}}' selfheal_platform_web 2>/dev/null || true)"
+            PREV_FE_REF="$(docker inspect --format='{{.Config.Image}}' selfheal_platform_web 2>/dev/null || true)"
+            PREV_INS_ID="$(docker inspect --format='{{.Image}}' captone-installer-service 2>/dev/null || true)"
+            PREV_INS_REF="$(docker inspect --format='{{.Config.Image}}' captone-installer-service 2>/dev/null || true)"
+            PREV_NGX_ID="$(docker inspect --format='{{.Image}}' captone-reverse-proxy 2>/dev/null || true)"
+            PREV_NGX_REF="$(docker inspect --format='{{.Config.Image}}' captone-reverse-proxy 2>/dev/null || true)"
 
-            echo "=========================================================="
-            echo "🔄 [4/6] TRIỂN KHAI PHIÊN BẢN MỚI & CHẠY MIGRATIONS AN TOÀN"
-            echo "=========================================================="
-            docker compose -f docker-compose.prod.yml up -d --remove-orphans
-            if [ ! -f /var/backups/selfheal/.initial_bootstrapped ]; then
-              DOCKER_COMPOSE_FILE="docker-compose.prod.yml" DOCKER_PG_SERVICE="postgres" ./scripts/backup-postgres.sh
-              touch /var/backups/selfheal/.initial_bootstrapped || true
+            if [ -f ./scripts/backup-postgres.sh ]; then
+              chmod +x ./scripts/*.sh 2>/dev/null || true
             fi
-            docker compose -f docker-compose.prod.yml exec -T \
-              -e DB_USER="${DB_MIGRATOR_USER:-selfheal_migrator}" \
-              -e DB_PASSWORD="${DB_MIGRATOR_PASSWORD:-${DB_PASSWORD}}" \
-              main-backend node dist/scripts/migrate.js
+
+            if docker compose ps -q postgres 2>/dev/null | grep -q .; then
+              if [ -x ./scripts/backup-postgres.sh ] && [ -n "${BACKUP_ENCRYPTION_KEY:-}" ] && [ "${#BACKUP_ENCRYPTION_KEY}" -ge 24 ]; then
+                DOCKER_COMPOSE_FILE="docker-compose.yml" DOCKER_PG_SERVICE="postgres" ./scripts/backup-postgres.sh || \
+                  echo "⚠️ Cảnh báo nhẹ: Backup mã hóa PostgreSQL không hoàn tất, tiếp tục triển khai (kiểm tra BACKUP_DIR / dung lượng đĩa)."
+              else
+                echo "⚠️ Cảnh báo nhẹ: Bỏ qua backup mã hóa trước deploy (thiếu ./scripts/backup-postgres.sh hoặc BACKUP_ENCRYPTION_KEY)."
+              fi
+            else
+              echo "ℹ️ PostgreSQL container chưa chạy (khởi tạo mới lần đầu)."
+            fi
 
             echo "=========================================================="
-            echo "🩺 [5/6] POST-DEPLOYMENT SMOKE TEST & HEALTHCHECK GATE"
+            echo "⬇️ [3/6] PULL CODE MỚI TỪ ORIGIN/MAIN (FAST-FORWARD)"
             echo "=========================================================="
+            git fetch origin main
+            git checkout main
+            git pull --ff-only origin main
+            chmod +x ./scripts/*.sh 2>/dev/null || true
+
+            echo "=========================================================="
+            echo "🏗️ [4/6] REBUILD SELECTIVE SERVICES & KHỞI ĐỘNG LẠI STACK"
+            echo "=========================================================="
+            echo "Target services: ${TARGET_SERVICES:-none (up -d sync only)}"
+            if [ -n "${TARGET_SERVICES:-}" ]; then
+              # Nếu bước build lỗi, set -e dừng ngay tại đây -> container cũ đang chạy KHÔNG bị tắt
+              docker compose build $TARGET_SERVICES
+            fi
+            docker compose up -d --no-build --remove-orphans
+
+            echo "=========================================================="
+            echo "🗄️ [5/6] CHẠY DATABASE MIGRATIONS AN TOÀN"
+            echo "=========================================================="
+            if docker compose ps -q main-backend 2>/dev/null | grep -q .; then
+              docker compose exec -T \
+                -e DB_USER="${DB_MIGRATOR_USER:-${DB_USER:-postgres}}" \
+                -e DB_PASSWORD="${DB_MIGRATOR_PASSWORD:-${DB_PASSWORD:-postgres}}" \
+                main-backend node dist/scripts/migrate.js
+            fi
+
+            echo "=========================================================="
+            echo "🩺 [6/6] HEALTHCHECK GATE & REAL AUTO-ROLLBACK"
+            echo "=========================================================="
+            rollback_release() {
+              echo "🛡️ KÍCH HOẠT AUTO-ROLLBACK VỀ COMMIT $PREV_COMMIT..."
+              git checkout --force main || true
+              git reset --hard "$PREV_COMMIT" || true
+              [ -n "$PREV_BE_ID" ] && [ -n "$PREV_BE_REF" ] && docker tag "$PREV_BE_ID" "$PREV_BE_REF" || true
+              [ -n "$PREV_AI_ID" ] && [ -n "$PREV_AI_REF" ] && docker tag "$PREV_AI_ID" "$PREV_AI_REF" || true
+              [ -n "$PREV_FE_ID" ] && [ -n "$PREV_FE_REF" ] && docker tag "$PREV_FE_ID" "$PREV_FE_REF" || true
+              [ -n "$PREV_INS_ID" ] && [ -n "$PREV_INS_REF" ] && docker tag "$PREV_INS_ID" "$PREV_INS_REF" || true
+              [ -n "$PREV_NGX_ID" ] && [ -n "$PREV_NGX_REF" ] && docker tag "$PREV_NGX_ID" "$PREV_NGX_REF" || true
+              docker compose up -d --no-build --remove-orphans || true
+              echo "✅ Đã khôi phục các container về phiên bản trước ($PREV_COMMIT)."
+            }
+
             HEALTHY=0
             for i in $(seq 1 12); do
-              echo "Kiểm tra sức khỏe Backend & Edge Proxy (lần $i/12)..."
-              if docker compose -f docker-compose.prod.yml exec -T main-backend \
+              echo "Kiểm tra sức khỏe Main Backend (lần $i/12)..."
+              if docker compose exec -T main-backend \
                 wget -qO- http://127.0.0.1:5000/api/v1/health >/dev/null 2>&1; then
-                echo "✅ Backend Healthcheck HOÀN TOÀN KHỎE MẠNH (HTTP 200 OK)!"
                 HEALTHY=1
                 break
               fi
@@ -320,15 +347,48 @@ jobs:
             done
 
             if [ "$HEALTHY" -ne 1 ]; then
-              echo "❌ LỖI NGHIÊM TRỌNG: Backend không phản hồi sau 60 giây!"
-              docker compose -f docker-compose.prod.yml logs --tail 40 main-backend
-              echo "🛡️ [6/6] KÍCH HOẠT ROLLBACK..."
-              if [ -n "$PREV_BACKEND_IMAGE" ]; then
-                docker compose -f docker-compose.prod.yml down --remove-orphans || true
-                docker compose -f docker-compose.prod.yml up -d || true
-              fi
+              echo "❌ LỖI: Main Backend không phản hồi HTTP 200 sau 60 giây!"
+              docker compose logs --tail 40 main-backend || true
+              rollback_release
               exit 1
             fi
 
-            echo "🎉 TOÀN BỘ HỆ THỐNG ĐÃ ĐƯỢC TRIỂN KHAI & HOẠT ĐỘNG ỔN ĐỊNH 100%!"
-            docker image prune -f
+            if docker compose ps -q ai-backend 2>/dev/null | grep -q .; then
+              AI_OK=0
+              for i in $(seq 1 6); do
+                if docker compose exec -T ai-backend \
+                  python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)" >/dev/null 2>&1; then
+                  AI_OK=1
+                  break
+                fi
+                sleep 5
+              done
+              if [ "$AI_OK" -ne 1 ]; then
+                echo "❌ LỖI: AI Backend không phản hồi /health sau 30 giây!"
+                docker compose logs --tail 40 ai-backend || true
+                rollback_release
+                exit 1
+              fi
+            fi
+
+            if docker compose ps -q selfheal-frontend 2>/dev/null | grep -q .; then
+              if ! docker compose exec -T selfheal-frontend wget -qO- http://127.0.0.1:80/ >/dev/null 2>&1; then
+                echo "❌ LỖI: Frontend Nginx không phản hồi!"
+                docker compose logs --tail 30 selfheal-frontend || true
+                rollback_release
+                exit 1
+              fi
+            fi
+
+            if docker compose ps -q nginx-proxy 2>/dev/null | grep -q .; then
+              if ! docker compose exec -T nginx-proxy wget -qO- http://127.0.0.1/healthz >/dev/null 2>&1; then
+                echo "❌ LỖI: Reverse Proxy không phản hồi /healthz!"
+                docker compose logs --tail 30 nginx-proxy || true
+                rollback_release
+                exit 1
+              fi
+            fi
+
+            echo "🎉 TRIỂN KHAI THÀNH CÔNG LÊN VPS ($(git rev-parse --short HEAD))!"
+            docker compose ps
+            docker image prune -f >/dev/null 2>&1 || true

@@ -56,9 +56,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate docker-compose.yml and docker-compose.prod.yml syntax
+      - name: Validate docker-compose.yml, docker-compose.prod.yml, and docker-compose.staging.yml syntax
         env:
           DB_PASSWORD: ci_dummy_db_password
+          DB_APP_PASSWORD: ci_dummy_db_app_password
           REDIS_PASSWORD: ci_dummy_redis_password
           JWT_SECRET: ci_dummy_jwt_secret_minimum_32_characters_long
           REFRESH_TOKEN_PEPPER: ci_dummy_refresh_pepper_minimum_32_chars_long
@@ -68,6 +69,7 @@ jobs:
         run: |
           docker compose -f docker-compose.yml config -q
           docker compose -f docker-compose.prod.yml config -q
+          docker compose -f docker-compose.staging.yml config -q
           test -d ./Main_backend
           test -d ./AI_backend
           test -d ./Frontend
@@ -149,8 +151,10 @@ jobs:
       - name: Execute PostgreSQL SQL Migrations
         run: npm run migrate:users
 
-      - name: Run Backend Test Suite (Incident & Report Models)
-        run: npm run test:ci
+      - name: Run Backend Test Suite (Incident, Report & Alert/Email Unit Tests)
+        run: |
+          npm run test:ci
+          npm run test:ci:unit
 
   # ============================================================================
   # 4. AI Backend CI: Python 3.12 + CPU PyTorch + GRU & RCA Pytest
@@ -257,6 +261,11 @@ jobs:
 
       - name: Install dependencies
         run: npm ci --legacy-peer-deps
+
+      - name: Run Frontend Regression Test Suite
+        env:
+          CI: "false"
+        run: npm run test:ci
 
       - name: Build Production Bundle
         env:
