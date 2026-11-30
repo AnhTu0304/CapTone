@@ -2,7 +2,7 @@ import test, { describe, afterEach, after, mock } from 'node:test';
 import assert from 'node:assert';
 import { pool } from '../config/database';
 import { closeRedis } from '../config/redis';
-import { AiService } from '../services/ai.service';
+import { AiService, normalizeCanonicalActionCode } from '../services/ai.service';
 import {
   WorkloadModel,
   IncidentModel,
@@ -121,5 +121,12 @@ describe('AiService.analyzeRootCause deployment payload forwarding', () => {
     });
     assert.strictEqual(sentBody.kubernetes?.deployment?.version, 'v1.2.1-faulty');
     assert.strictEqual(sentBody.kubernetes?.deployment?.previous_version, 'v1.2.0-stable');
+  });
+
+  test('normalizeCanonicalActionCode maps agent/DB aliases into canonical blocked_actions codes', () => {
+    assert.strictEqual(normalizeCanonicalActionCode('CLEANUP_TEMP_FILES'), 'CLEANUP_STORAGE');
+    assert.strictEqual(normalizeCanonicalActionCode('cleanup_temporary_files'), 'CLEANUP_STORAGE');
+    assert.strictEqual(normalizeCanonicalActionCode('BLOCK_IP_TEMP'), 'TEMPORARY_IP_BLOCK');
+    assert.strictEqual(normalizeCanonicalActionCode('RESTART_POD'), 'RESTART_POD');
   });
 });

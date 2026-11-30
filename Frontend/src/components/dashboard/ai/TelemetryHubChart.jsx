@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BarChart2, Table2 } from 'lucide-react';
 
@@ -239,7 +239,11 @@ const TelemetryHubChart = ({
   };
 
   const sweepTargetX = getMiniX(activeSweepIdx);
-  const isSweepWrapReset = activeSweepIdx >= Math.max(totalStepsCount - 1, 0);
+  const prevSweepIdxRef = useRef(activeSweepIdx);
+  const isSweepWrapReset = activeSweepIdx < prevSweepIdxRef.current;
+  useEffect(() => {
+    prevSweepIdxRef.current = activeSweepIdx;
+  }, [activeSweepIdx]);
   const isBatchCompleteStep = activeSweepIdx === 0;
 
   const displayedConfigs = activeMetricCfg ? [activeMetricCfg] : metricConfigs;

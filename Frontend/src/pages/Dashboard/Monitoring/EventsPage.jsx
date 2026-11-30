@@ -344,7 +344,6 @@ export const EventsPage = () => {
   const kpiCardStyle = (accent, isSelected = false) => ({
     backgroundColor: '#FFFFFF',
     border: isSelected ? `1px solid ${accent}` : '1px solid rgba(226, 232, 240, 0.95)',
-    borderTop: `2.5px solid ${accent}`,
     borderRadius: '12px',
     padding: '11px 14px',
     boxShadow: isSelected

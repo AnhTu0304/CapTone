@@ -782,9 +782,17 @@ export class TelemetryPipelineService {
           });
         }
         if (rca.incident_id) {
+          const isInsufficientEvidenceNoAction =
+            String(rca.root_cause?.cause || '').toUpperCase() === 'UNKNOWN' ||
+            String((rca.root_cause as any)?.evidence_status || '').toUpperCase() === 'INSUFFICIENT_EVIDENCE';
+          const missingEvList: string[] = Array.isArray((rca as any)?.missing_evidence)
+            ? (rca as any).missing_evidence
+            : [];
+          const missingSuffix = missingEvList.length > 0 ? ` | Thiếu bằng chứng: ${missingEvList.join('; ')}` : '';
           CriticalIncidentNotificationService.notifyIfNeeded(rca.incident_id, {
-            reasonStage: 'NO_ACTION',
-            failureMessage: rca.recommendation?.reason || null,
+            reasonStage: isInsufficientEvidenceNoAction ? 'INSUFFICIENT_EVIDENCE' : 'NO_ACTION',
+            allowNonCritical: isInsufficientEvidenceNoAction,
+            failureMessage: `${rca.recommendation?.reason || 'Hệ thống giữ nguyên trạng thái an toàn (NO_ACTION).'}${missingSuffix}`,
           }).catch((err) => {
             console.warn('[TelemetryPipelineService] Gửi cảnh báo khẩn NO_ACTION thất bại:', err?.message || err);
           });
@@ -960,6 +968,7 @@ export class TelemetryPipelineService {
           if (rca.incident_id) {
             CriticalIncidentNotificationService.notifyIfNeeded(rca.incident_id, {
               reasonStage: 'HEALING_FAILED',
+              allowNonCritical: true,
               failureMessage: latestActError,
             }).catch((err) => {
               console.warn('[TelemetryPipelineService] Gửi cảnh báo khẩn HEALING_FAILED (cooldown) thất bại:', err?.message || err);
@@ -1191,6 +1200,43 @@ export class TelemetryPipelineService {
         return;
       }
 
+      // Guard against dispatching redundant N -> N replica scaling when K8s Deployment is already healthy at target_replicas
+      const recTargetRep = Number((rca.recommendation?.action_parameters as any)?.target_replicas);
+      if (
+        rawAction === 'SCALE_REPLICAS' &&
+        validTargetWorkloadId &&
+        Number.isFinite(recTargetRep) &&
+        recTargetRep >= 1 &&
+        String(rca.root_cause?.cause || '').toLowerCase() === 'insufficient available replicas'
+      ) {
+        try {
+          const liveDepRes = await pool.query(
+            `SELECT desired_replicas, available_replicas, ready_replicas FROM deployments WHERE workload_id = $1::uuid LIMIT 1;`,
+            [validTargetWorkloadId]
+          );
+          const depRow = liveDepRes.rows[0];
+          if (
+            depRow &&
+            Number(depRow.desired_replicas) === recTargetRep &&
+            Number(depRow.available_replicas) >= recTargetRep &&
+            Number(depRow.ready_replicas) >= recTargetRep
+          ) {
+            console.log(
+              `ℹ️ [PolicyEngine] Skipped redundant SCALE_REPLICAS (${recTargetRep}→${recTargetRep}) for '${canonicalTargetName}': Deployment already has ${depRow.ready_replicas}/${depRow.desired_replicas} ready replicas.`
+            );
+            if (rca.recommendation_id) {
+              await pool.query(
+                `UPDATE ai_recommendations SET status = 'APPLIED' WHERE id = $1;`,
+                [rca.recommendation_id]
+              ).catch(() => {});
+            }
+            return;
+          }
+        } catch (depCheckErr) {
+          console.warn('[PolicyEngine] Failed pre-dispatch deployment check:', depCheckErr);
+        }
+      }
+
       // Case 3: AUTONOMOUS HEALING TRIGGERED!
       console.log(`⚡ [AutonomousSelfHealing] Matched ACTIVE AUTO Policy '${policy.policy_name}'!`);
       console.log(`   - Target Service: ${canonicalTargetName} (${targetNamespace})`);
@@ -1233,6 +1279,9 @@ export class TelemetryPipelineService {
         action: policy.action_name,
         target: canonicalTargetName,
         namespace: targetNamespace,
+        params: {
+          ...(rca.recommendation?.action_parameters || {}),
+        },
         triggered_by: 'Autonomous Policy Engine',
         started_at: new Date().toISOString(),
       };
@@ -1351,6 +1400,7 @@ export class TelemetryPipelineService {
         if (rca.incident_id) {
           CriticalIncidentNotificationService.notifyIfNeeded(rca.incident_id, {
             reasonStage: 'HEALING_FAILED',
+            allowNonCritical: true,
             failureMessage: 'Không có Kubernetes Agent nào trực tuyến để nhận lệnh tự phục hồi.',
           }).catch((err) => {
             console.warn('[TelemetryPipelineService] Gửi cảnh báo khẩn HEALING_FAILED thất bại:', err?.message || err);

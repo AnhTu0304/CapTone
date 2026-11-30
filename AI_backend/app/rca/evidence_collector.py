@@ -155,6 +155,10 @@ class EvidenceCollector:
     )
     TIMEOUT_LOG_PATTERN = re.compile(r"timeout|timed out|context deadline exceeded", re.I)
     CRASH_LOG_PATTERN = re.compile(r"crash|fatal|panic|segmentation fault", re.I)
+    NETWORK_LOG_PATTERN = re.compile(
+        r"networkunavailable|networkpluginnotready|cni.*(fail|error|not ready)|packet loss|network is unreachable|enetunreach|host is unreachable",
+        re.I,
+    )
 
     def collect(
         self,
@@ -431,6 +435,74 @@ class EvidenceCollector:
                         resource_name=p.pod_name,
                     ))
 
+        desired_rep = (
+            k_data.deployment.desired_replicas
+            if (k_data and k_data.deployment and k_data.deployment.desired_replicas is not None)
+            else getattr(k_data, "desired_replicas", None)
+        )
+        available_rep = (
+            k_data.deployment.available_replicas
+            if (k_data and k_data.deployment and k_data.deployment.available_replicas is not None)
+            else getattr(k_data, "available_replicas", None)
+        )
+        if desired_rep is not None and available_rep is not None and desired_rep > 0 and available_rep < desired_rep:
+            evidences.append(EvidenceItem(
+                source=EvidenceSource.DEPLOYMENT,
+                evidence_type=EvidenceType.INSUFFICIENT_REPLICAS,
+                target_resource=target_res,
+                target_uid=target_uid,
+                timestamp=None,
+                value={"desired_replicas": desired_rep, "available_replicas": available_rep},
+                description=f"Số lượng Pod sẵn sàng ({available_rep}/{desired_rep}) thấp hơn số lượng bản sao mong muốn",
+                reliability=0.90,
+                metadata={"cluster_id": payload.cluster_id, "workload": target_workload},
+                attribution_status=EvidenceAttribution.DIRECT,
+                resource_kind="Deployment",
+                resource_name=target_workload or payload.service_id,
+            ))
+
+        probe_cfg_sources: list[Any] = []
+        if k_data and getattr(k_data, "probe_config", None):
+            probe_cfg_sources.append(k_data.probe_config)
+        for p in all_pods:
+            if _is_pod_belonging_to_workload(p.pod_name, p, target_workload) and getattr(p, "probe_config", None):
+                probe_cfg_sources.append(p.probe_config)
+
+        tight_probe_reasons: list[str] = []
+        for cfg in probe_cfg_sources:
+            cfg_dict = cfg.model_dump() if hasattr(cfg, "model_dump") else (cfg if isinstance(cfg, dict) else {})
+            for probe_kind in ("liveness", "readiness"):
+                spec = cfg_dict.get(probe_kind)
+                if hasattr(spec, "model_dump"):
+                    spec = spec.model_dump()
+                if not isinstance(spec, dict):
+                    continue
+                t_sec = spec.get("timeout_seconds")
+                init_sec = spec.get("initial_delay_seconds")
+                fail_th = spec.get("failure_threshold")
+                if t_sec is not None and t_sec <= 1:
+                    tight_probe_reasons.append(f"{probe_kind}.timeoutSeconds={t_sec}s quá chặt (<= 1s)")
+                if init_sec is not None and init_sec < 3:
+                    tight_probe_reasons.append(f"{probe_kind}.initialDelaySeconds={init_sec}s quá ngắn (< 3s)")
+                if fail_th is not None and fail_th <= 1:
+                    tight_probe_reasons.append(f"{probe_kind}.failureThreshold={fail_th} quá nhạy (<= 1)")
+        if tight_probe_reasons:
+            dedup_probe = list(dict.fromkeys(tight_probe_reasons))
+            evidences.append(EvidenceItem(
+                source=EvidenceSource.DEPLOYMENT,
+                evidence_type=EvidenceType.PROBE_CONFIG_TIGHT,
+                target_resource=target_res,
+                target_uid=target_uid,
+                timestamp=None,
+                value={"issues": dedup_probe},
+                description="Phát hiện cấu hình Health Probe quá chặt trong spec container: " + "; ".join(dedup_probe),
+                reliability=0.92,
+                metadata={"cluster_id": payload.cluster_id, "probe_issues": dedup_probe},
+                attribution_status=EvidenceAttribution.DIRECT,
+                resource_kind="Pod",
+                resource_name=payload.suspected_pod_name or payload.service_id,
+            ))
+
         # ----------------------------------------------------
         # 3. KUBERNETES EVENTS EVIDENCE (STRICT ISOLATION)
         # ----------------------------------------------------
@@ -478,6 +550,26 @@ class EvidenceCollector:
                         resource_kind="Pod" if real_pod else "Event",
                         resource_name=real_pod or "unattributed-event",
                     ))
+            if self.NETWORK_LOG_PATTERN.search(ev_str):
+                evidences.append(EvidenceItem(
+                    source=EvidenceSource.KUBERNETES_EVENT,
+                    evidence_type=EvidenceType.NETWORK_DEGRADATION_SIGNAL,
+                    target_resource=ev_res,
+                    target_uid=ev_uid,
+                    timestamp=ev_ts,
+                    value={"event_text": ev_str},
+                    description=f"Sự kiện Kubernetes ghi nhận lỗi/suy giảm kết nối mạng: '{ev_str}'",
+                    reliability=0.90,
+                    metadata={
+                        "cluster_id": payload.cluster_id,
+                        "raw_event": ev,
+                        "pod_name": real_pod,
+                        "has_structured_metadata": has_struct,
+                    },
+                    attribution_status=attribution,
+                    resource_kind="Pod" if real_pod else "Event",
+                    resource_name=real_pod or "unattributed-event",
+                ))
 
         # ----------------------------------------------------
         # 4. NODE CONDITIONS EVIDENCE
@@ -529,6 +621,22 @@ class EvidenceCollector:
                     timestamp=None,
                     value={"DiskPressure": True},
                     description=f"Host Node '{n.node_name}' đang ghi nhận DiskPressure",
+                    reliability=0.95,
+                    metadata={"cluster_id": payload.cluster_id, "node_name": n.node_name},
+                    attribution_status=EvidenceAttribution.DIRECT,
+                    resource_kind="Node",
+                    resource_name=n.node_name,
+                ))
+
+            if bool(conds.get("NetworkUnavailable")):
+                evidences.append(EvidenceItem(
+                    source=EvidenceSource.NODE_CONDITION,
+                    evidence_type=EvidenceType.NODE_NETWORK_UNAVAILABLE,
+                    target_resource=node_res,
+                    target_uid=node_uid,
+                    timestamp=None,
+                    value={"NetworkUnavailable": True},
+                    description=f"Host Node '{n.node_name}' đang ghi nhận NetworkUnavailable (mất kết nối mạng cụm)",
                     reliability=0.95,
                     metadata={"cluster_id": payload.cluster_id, "node_name": n.node_name},
                     attribution_status=EvidenceAttribution.DIRECT,
@@ -640,6 +748,21 @@ class EvidenceCollector:
                     value={"log_snippet": line[:500]},
                     description=f"Nhật ký ghi nhận ứng dụng bị sập nghiêm trọng: '{line[:120]}'",
                     reliability=0.90,
+                    metadata={"cluster_id": payload.cluster_id},
+                    attribution_status=log_attr,
+                    resource_kind="Pod",
+                    resource_name=payload.suspected_pod_name or payload.service_id,
+                ))
+            if self.NETWORK_LOG_PATTERN.search(line):
+                evidences.append(EvidenceItem(
+                    source=EvidenceSource.LOGS,
+                    evidence_type=EvidenceType.NETWORK_DEGRADATION_SIGNAL,
+                    target_resource=log_res,
+                    target_uid=log_target_uid,
+                    timestamp=extracted_log_ts,
+                    value={"log_snippet": line[:500]},
+                    description=f"Nhật ký ghi nhận suy giảm kết nối/mất gói mạng: '{line[:120]}'",
+                    reliability=0.88,
                     metadata={"cluster_id": payload.cluster_id},
                     attribution_status=log_attr,
                     resource_kind="Pod",

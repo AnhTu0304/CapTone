@@ -123,7 +123,7 @@ export class IncidentModel {
     }
 
     const query = `
-      SELECT id, status, created_at, occurrence_count, severity, target_name
+      SELECT id, status, created_at, occurrence_count, severity, target_name, incident_type, title
       FROM incidents
       WHERE ${conditions.join(' AND ')}
       ORDER BY created_at DESC

@@ -14,6 +14,7 @@ import { isExcludedSystemService } from '../utils/systemServiceFilter';
 
 export type CriticalAlertReasonStage =
   | 'NO_ACTION'
+  | 'INSUFFICIENT_EVIDENCE'
   | 'NO_POLICY'
   | 'POLICY_DISABLED'
   | 'HITL_PENDING'
@@ -23,6 +24,7 @@ export type CriticalAlertReasonStage =
 export interface CriticalAlertNotifyOptions {
   reasonStage: CriticalAlertReasonStage;
   force?: boolean;
+  allowNonCritical?: boolean;
   excludeHitlApprovers?: boolean;
   failureMessage?: string | null;
   triggeredByUserId?: string | null;
@@ -159,7 +161,7 @@ export class CriticalIncidentNotificationService {
     if (force) return true;
     if (!settings.critical_email_enabled) return false;
     const upperStage = String(reasonStage || '').toUpperCase();
-    if (upperStage === 'NO_ACTION' && !settings.notify_on_no_action) return false;
+    if ((upperStage === 'NO_ACTION' || upperStage === 'INSUFFICIENT_EVIDENCE') && !settings.notify_on_no_action) return false;
     if (upperStage === 'HEALING_FAILED' && !settings.notify_on_healing_failed) return false;
     return true;
   }
@@ -241,7 +243,7 @@ export class CriticalIncidentNotificationService {
     }
 
     const severity = String(incident.severity || 'HIGH').toUpperCase();
-    if (!options.force && severity !== 'CRITICAL') {
+    if (!options.force && !options.allowNonCritical && severity !== 'CRITICAL') {
       return {
         notified: false,
         suppressedByCooldown: false,
@@ -364,10 +366,15 @@ export class CriticalIncidentNotificationService {
       incident.node_name ||
       null;
 
-    const notifTitle = `🚨 Khẩn cấp trên ${serviceName}`;
+    const notifTitle =
+      options.reasonStage === 'INSUFFICIENT_EVIDENCE'
+        ? `⚠️ Thiếu bằng chứng RCA trên ${serviceName}`
+        : `🚨 Khẩn cấp trên ${serviceName}`;
     const stageShort =
       options.reasonStage === 'NO_ACTION'
         ? 'Cầu dao ngắt / NO_ACTION (cần kỹ sư kiểm tra)'
+        : options.reasonStage === 'INSUFFICIENT_EVIDENCE'
+        ? 'Chưa đủ bằng chứng chẩn đoán (UNKNOWN / cần bổ sung dữ liệu)'
         : options.reasonStage === 'HEALING_FAILED'
         ? 'Tự phục hồi thất bại'
         : options.reasonStage === 'NO_POLICY'

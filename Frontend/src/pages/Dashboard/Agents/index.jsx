@@ -288,7 +288,7 @@ helm upgrade --install selfheal-agent selfheal/selfheal-agent \\
 
       {/* 2. Stat Summary Cards */}
       <div className="dash-grid-4" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '12px' }}>
-        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px', borderTop: '2.5px solid #059669' }}>
+        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>{t('agents.kpi.totalAgents')}</span>
             <Radio size={14} color="#059669" />
@@ -306,7 +306,7 @@ helm upgrade --install selfheal-agent selfheal/selfheal-agent \\
           </div>
         </div>
 
-        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px', borderTop: '2.5px solid #10B981' }}>
+        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>{t('agents.kpi.avgHeartbeat')}</span>
             <Clock size={14} color="#10B981" />
@@ -324,7 +324,7 @@ helm upgrade --install selfheal-agent selfheal/selfheal-agent \\
           </div>
         </div>
 
-        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px', borderTop: '2.5px solid #3B82F6' }}>
+        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>{t('agents.kpi.cpuRamTitle')}</span>
             <Cpu size={14} color="#3B82F6" />
@@ -342,7 +342,7 @@ helm upgrade --install selfheal-agent selfheal/selfheal-agent \\
           </div>
         </div>
 
-        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px', borderTop: `2.5px solid ${onlineAgents.length > 0 ? '#10B981' : '#94A3B8'}` }}>
+        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>{t('agents.kpi.ebpfProbes')}</span>
             <CheckCircle2 size={14} color={onlineAgents.length > 0 ? '#10B981' : '#94A3B8'} />

@@ -428,7 +428,6 @@ export const HealingActionsPage = ({ onNavigate }) => {
   const kpiCardStyle = (accent) => ({
     backgroundColor: '#FFFFFF',
     border: '1px solid rgba(226, 232, 240, 0.95)',
-    borderTop: `2.5px solid ${accent}`,
     borderRadius: '12px',
     padding: '11px 14px',
     boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)',
@@ -655,7 +654,6 @@ export const HealingActionsPage = ({ onNavigate }) => {
                 padding: '12px 14px',
                 backgroundColor: st.active ? `${st.color}08` : '#F8FAFC',
                 border: st.active ? `1px solid ${st.color}66` : '1px solid #E2E8F0',
-                borderTop: `2.5px solid ${st.color}`,
                 borderRadius: '11px',
                 display: 'flex',
                 flexDirection: 'column',
@@ -805,7 +803,6 @@ export const HealingActionsPage = ({ onNavigate }) => {
                   padding: '14px 18px',
                   backgroundColor: '#FFFFFF',
                   border: '1px solid #E2E8F0',
-                  borderLeft: '3.5px solid #2563EB',
                   borderRadius: '11px',
                   boxShadow: '0 2px 10px rgba(15, 23, 42, 0.03)',
                 }}
@@ -972,7 +969,6 @@ export const HealingActionsPage = ({ onNavigate }) => {
                     padding: '12px 15px',
                     backgroundColor: '#F8FAFC',
                     border: '1px solid #E2E8F0',
-                    borderLeft: `3.5px solid ${isSuccess ? '#10B981' : isFailed ? '#EF4444' : '#64748B'}`,
                     borderRadius: '10px',
                     display: 'flex',
                     alignItems: 'center',

@@ -149,6 +149,99 @@ export const mergePolledPredictions = (prevList = [], dbList = []) => {
   return merged;
 };
 
+export const resolveScaleActionLabel = (item, norm, prevRepTrack, t) => {
+  const rep =
+    item?.result?.details?.replicas ??
+    item?.details?.replicas ??
+    item?.result?.params?.target_replicas ??
+    item?.action_parameters?.target_replicas ??
+    item?.target_replicas;
+  const curRep =
+    item?.result?.details?.current_replicas ??
+    item?.details?.current_replicas ??
+    item?.result?.params?.current_replicas ??
+    item?.action_parameters?.current_replicas ??
+    item?.current_replicas;
+  const scaleDir = String(
+    item?.result?.details?.scale_direction ?? item?.details?.scale_direction ?? ''
+  ).toLowerCase();
+
+  // Chỉ xét ngữ cảnh hành động trực tiếp (loại trừ policy_name như 'POL-SCALE-OUT-TRAFFIC' và incident_title cũ)
+  const directActionText = `${item?.result?.message || ''} ${item?.reason || ''} ${item?.reasoning || ''} ${item?.details?.strategy || ''}`.toLowerCase();
+  const isExplicitDown =
+    norm === 'SCALE_DOWN' ||
+    norm === 'SCALE_IN' ||
+    scaleDir === 'down' ||
+    directActionText.includes('scale_down') ||
+    directActionText.includes('scale-down') ||
+    directActionText.includes('scale down') ||
+    directActionText.includes('scale_in') ||
+    directActionText.includes('scale-in') ||
+    directActionText.includes('scale in') ||
+    directActionText.includes('underutilized') ||
+    directActionText.includes('thu hẹp') ||
+    directActionText.includes('thu nhỏ') ||
+    directActionText.includes('dư thừa');
+  const isExplicitUp =
+    norm === 'SCALE_UP' ||
+    scaleDir === 'up' ||
+    directActionText.includes('scale_up') ||
+    directActionText.includes('scale-up') ||
+    directActionText.includes('scale up') ||
+    directActionText.includes('scale_out') ||
+    directActionText.includes('scale-out') ||
+    directActionText.includes('scale out') ||
+    directActionText.includes('quá tải') ||
+    directActionText.includes('cpu_overload') ||
+    directActionText.includes('mở rộng');
+  const isExplicitKeep =
+    scaleDir === 'unchanged' ||
+    Boolean(item?.result?.details?.already_at_target || item?.details?.already_at_target) ||
+    directActionText.includes('already has') ||
+    directActionText.includes('giữ nguyên');
+
+  const hasRep = rep !== undefined && rep !== null && !isNaN(Number(rep));
+  const hasCurRep = curRep !== undefined && curRep !== null && !isNaN(Number(curRep));
+  const numRep = hasRep ? Number(rep) : null;
+  const numCurRep = hasCurRep ? Number(curRep) : null;
+
+  let direction = null;
+  if (scaleDir === 'down') direction = 'DOWN';
+  else if (scaleDir === 'up') direction = 'UP';
+  else if (isExplicitKeep) direction = 'KEEP';
+  else if (hasRep && hasCurRep) {
+    if (numRep < numCurRep) direction = 'DOWN';
+    else if (numRep > numCurRep) direction = 'UP';
+    else direction = 'KEEP';
+  } else if (hasRep && prevRepTrack !== null && !isNaN(prevRepTrack) && numRep !== prevRepTrack) {
+    direction = numRep < prevRepTrack ? 'DOWN' : 'UP';
+  } else if (isExplicitUp && !isExplicitDown) {
+    direction = 'UP';
+  } else if (isExplicitDown && !isExplicitUp) {
+    direction = 'DOWN';
+  } else if (hasRep && prevRepTrack !== null && numRep === prevRepTrack) {
+    direction = 'KEEP';
+  } else if (hasRep && numRep >= 3) {
+    direction = 'UP';
+  } else if (hasRep && numRep <= 1) {
+    direction = 'DOWN';
+  }
+
+  const base =
+    direction === 'DOWN'
+      ? t('overview.actions.SCALE_DOWN')
+      : direction === 'UP'
+        ? t('overview.actions.SCALE_UP')
+        : direction === 'KEEP'
+          ? t('overview.actions.SCALE_KEEP')
+          : t('overview.actions.SCALE_REPLICAS');
+
+  return {
+    label: hasRep ? `${base} (→ ${numRep})` : base,
+    nextRep: numRep,
+  };
+};
+
 const areEntityListsEquivalent = (prevList, nextList) => {
   if (!Array.isArray(prevList) || !Array.isArray(nextList) || prevList.length !== nextList.length) {
     return false;
@@ -725,6 +818,14 @@ export const OverviewPage = () => {
       return;
     }
     let unsubscribe = null;
+    let wsFetchTimer = null;
+    const scheduleSilentRefetch = () => {
+      if (wsFetchTimer) clearTimeout(wsFetchTimer);
+      wsFetchTimer = setTimeout(() => {
+        wsFetchTimer = null;
+        fetchData(true);
+      }, 300);
+    };
     try {
       unsubscribe = telemetryService.subscribeWebSocket(
         currentServiceTarget,
@@ -843,7 +944,7 @@ export const OverviewPage = () => {
               const filtered = prev.filter((item) => item.id !== appr.id);
               return [{ ...appr, status: 'PENDING' }, ...filtered.slice(0, 19)];
             });
-            fetchData(true);
+            scheduleSilentRefetch();
           }
 
           // F. Cập nhật hành động tự phục hồi & hậu kiểm tự đóng sự cố
@@ -859,7 +960,7 @@ export const OverviewPage = () => {
               'recovery_verified',
             ].includes(payload.type)
           ) {
-            fetchData(true);
+            scheduleSilentRefetch();
           }
 
           // G. Thông số toàn cụm máy chủ (CPU/RAM/Disk thực tế từ NodeResourceCollector / metrics.k8s.io)
@@ -920,6 +1021,7 @@ export const OverviewPage = () => {
     }
 
     return () => {
+      if (wsFetchTimer) clearTimeout(wsFetchTimer);
       if (typeof unsubscribe === 'function') unsubscribe();
     };
   }, [isClusterOnline, currentServiceTarget, clusterParam, fetchData, calculateClusterNodeMetrics, applyLatestNodeMetricFallback]);
@@ -1352,52 +1454,8 @@ export const OverviewPage = () => {
         return ip ? t('overview.actions.BLOCK_IP_SPECIFIC', { ip }) : t('overview.actions.BLOCK_IP_TEMP');
       }
 
-      if (norm === 'SCALE_REPLICAS' || norm === 'SCALE_DOWN' || norm === 'SCALE_UP') {
-        const rep = item?.result?.details?.replicas ?? item?.details?.replicas ?? item?.result?.params?.target_replicas ?? item?.target_replicas;
-        const curRep = item?.result?.details?.current_replicas ?? item?.details?.current_replicas ?? item?.result?.params?.current_replicas ?? item?.current_replicas;
-        // Chỉ xét ngữ cảnh hành động trực tiếp (loại trừ incident_title cũ để tránh nhiễu lịch sử)
-        const directActionText = `${item?.result?.message || ''} ${item?.reason || ''} ${item?.reasoning || ''} ${item?.policy_name || ''} ${item?.details?.strategy || ''}`.toLowerCase();
-        let isDown =
-          norm === 'SCALE_DOWN' ||
-          directActionText.includes('scale_down') ||
-          directActionText.includes('scale-down') ||
-          directActionText.includes('scale down') ||
-          directActionText.includes('scale_in') ||
-          directActionText.includes('scale-in') ||
-          directActionText.includes('scale in') ||
-          directActionText.includes('underutilized') ||
-          directActionText.includes('thu hẹp') ||
-          directActionText.includes('thu nhỏ') ||
-          directActionText.includes('dư thừa');
-        let isUp =
-          norm === 'SCALE_UP' ||
-          directActionText.includes('scale_up') ||
-          directActionText.includes('scale-up') ||
-          directActionText.includes('scale up') ||
-          directActionText.includes('scale_out') ||
-          directActionText.includes('scale-out') ||
-          directActionText.includes('scale out') ||
-          directActionText.includes('quá tải') ||
-          directActionText.includes('cpu_overload') ||
-          directActionText.includes('mở rộng') ||
-          directActionText.includes('traffic');
-
-        if (rep !== undefined && rep !== null && curRep !== undefined && curRep !== null && !isNaN(Number(rep)) && !isNaN(Number(curRep))) {
-          if (Number(rep) < Number(curRep)) {
-            isDown = true;
-            isUp = false;
-          } else if (Number(rep) > Number(curRep)) {
-            isUp = true;
-            isDown = false;
-          }
-        } else if (isUp && !isDown) {
-          isDown = false;
-        } else if (isDown && !isUp) {
-          isUp = false;
-        }
-
-        const base = isDown ? t('overview.actions.SCALE_DOWN') : isUp ? t('overview.actions.SCALE_UP') : t('overview.actions.SCALE_REPLICAS');
-        return rep !== undefined && rep !== null ? `${base} (→ ${rep})` : base;
+      if (norm === 'SCALE_REPLICAS' || norm === 'SCALE_DOWN' || norm === 'SCALE_UP' || norm === 'SCALE_IN') {
+        return resolveScaleActionLabel(item, norm, null, t).label;
       }
       return ACTION_VI_MAP[str] || ACTION_VI_MAP[norm] || str;
     };
@@ -1547,76 +1605,11 @@ export const OverviewPage = () => {
         item.result?.action ||
         item.display_action_name;
       const norm = String(rawCode || '').trim().toUpperCase().replace(/\s+/g, '_');
-      if (norm === 'SCALE_REPLICAS' || norm === 'SCALE_DOWN' || norm === 'SCALE_UP') {
-        const rep =
-          item?.result?.details?.replicas ??
-          item?.details?.replicas ??
-          item?.result?.params?.target_replicas ??
-          item?.target_replicas;
-        const curRep =
-          item?.result?.details?.current_replicas ??
-          item?.details?.current_replicas ??
-          item?.result?.params?.current_replicas ??
-          item?.current_replicas;
-
-        // Chỉ kiểm tra ngữ cảnh trực tiếp của hành động này (loại trừ incident_title để không bị dính nhãn sự cố cũ)
-        const directActionText = `${item?.result?.message || ''} ${item?.reason || ''} ${item?.reasoning || ''} ${item?.policy_name || ''} ${item?.details?.strategy || ''}`.toLowerCase();
-        const isExplicitDown =
-          norm === 'SCALE_DOWN' ||
-          directActionText.includes('scale_down') ||
-          directActionText.includes('scale-down') ||
-          directActionText.includes('scale down') ||
-          directActionText.includes('scale_in') ||
-          directActionText.includes('scale-in') ||
-          directActionText.includes('scale in') ||
-          directActionText.includes('underutilized') ||
-          directActionText.includes('thu hẹp') ||
-          directActionText.includes('thu nhỏ') ||
-          directActionText.includes('dư thừa');
-        const isExplicitUp =
-          norm === 'SCALE_UP' ||
-          directActionText.includes('scale_up') ||
-          directActionText.includes('scale-up') ||
-          directActionText.includes('scale up') ||
-          directActionText.includes('scale_out') ||
-          directActionText.includes('scale-out') ||
-          directActionText.includes('scale out') ||
-          directActionText.includes('quá tải') ||
-          directActionText.includes('cpu_overload') ||
-          directActionText.includes('mở rộng') ||
-          directActionText.includes('traffic');
-
-        if (rep !== undefined && rep !== null) {
-          const numRep = Number(rep);
-          // Ưu tiên 1: So sánh với curRep nếu có
-          if (curRep !== undefined && curRep !== null && !isNaN(Number(curRep)) && Number(curRep) !== numRep) {
-            const numCurRep = Number(curRep);
-            if (numRep < numCurRep) {
-              finalLabel = `${t('overview.actions.SCALE_DOWN')} (→ ${numRep})`;
-            } else {
-              finalLabel = `${t('overview.actions.SCALE_UP')} (→ ${numRep})`;
-            }
-          }
-          // Ưu tiên 2: So sánh theo tiến trình thời gian với số Pod của bước trước (prevRepTrack)
-          else if (prevRepTrack !== null && !isNaN(prevRepTrack) && numRep !== prevRepTrack) {
-            if (numRep < prevRepTrack) {
-              finalLabel = `${t('overview.actions.SCALE_DOWN')} (→ ${numRep})`;
-            } else {
-              finalLabel = `${t('overview.actions.SCALE_UP')} (→ ${numRep})`;
-            }
-          }
-          // Ưu tiên 3: Nếu là bước đầu tiên hoặc số Pod không đổi, xét từ khóa hành động trực tiếp
-          else if (isExplicitUp && !isExplicitDown) {
-            finalLabel = `${t('overview.actions.SCALE_UP')} (→ ${numRep})`;
-          } else if (isExplicitDown && !isExplicitUp) {
-            finalLabel = `${t('overview.actions.SCALE_DOWN')} (→ ${numRep})`;
-          } else if (numRep >= 3) {
-            finalLabel = `${t('overview.actions.SCALE_UP')} (→ ${numRep})`;
-          } else {
-            finalLabel = `${t('overview.actions.SCALE_DOWN')} (→ ${numRep})`;
-          }
-
-          prevRepTrack = numRep;
+      if (norm === 'SCALE_REPLICAS' || norm === 'SCALE_DOWN' || norm === 'SCALE_UP' || norm === 'SCALE_IN') {
+        const resolvedScale = resolveScaleActionLabel(item, norm, prevRepTrack, t);
+        if (resolvedScale.nextRep !== null) {
+          finalLabel = resolvedScale.label;
+          prevRepTrack = resolvedScale.nextRep;
         }
       } else if (
         norm === 'BLOCK_IP_TEMP' ||
@@ -1684,10 +1677,10 @@ export const OverviewPage = () => {
       ? parsedAnalysis.similar_incident_ids
       : [];
     const logEvidenceCount = evidenceItems.filter((s) =>
-      /log|error|warn|exception|stacktrace|5xx|timeout|refused/i.test(s)
+      /log|error|warn|exception|stacktrace|5xx|timeout|refused|enetunreach|enotfound|no space|packet|unreachable/i.test(s)
     ).length;
     const k8sEventEvidenceCount = evidenceItems.filter((s) =>
-      /oom|backoff|crashloop|evict|unhealthy|probe|restart|kube|event/i.test(s)
+      /oom|backoff|crashloop|evict|unhealthy|probe|restart|kube|event|networkunavailable|failedscheduling|pending|replica|available/i.test(s)
     ).length;
     const isMissingK8sEvents = missingEv.some((m) => m.includes('kubernetes events') || m.includes('k8s'));
     const rawRcaConf =
@@ -2176,18 +2169,6 @@ export const OverviewPage = () => {
                   e.currentTarget.style.borderColor = 'rgba(226, 232, 240, 0.95)';
                 }}
               >
-                {/* Thanh nhấn sắc mảnh ở đỉnh thẻ */}
-                <span
-                  style={{
-                    position: 'absolute',
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    height: '2.5px',
-                    background: `linear-gradient(90deg, ${card.accent} 0%, ${card.accent}55 100%)`,
-                  }}
-                />
-
                 {/* Hàng tiêu đề + Biểu tượng */}
                 <div
                   style={{

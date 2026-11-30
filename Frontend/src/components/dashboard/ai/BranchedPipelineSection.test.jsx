@@ -801,4 +801,47 @@ describe('Diagram 2 Branched Pipeline Architecture (Full 01->03 + 4 Agents -> 16
     expect(autoCard.textContent).toMatch(/Sẵn sàng/i);
     expect(autoCard.textContent).not.toMatch(/Đang thực thi/i);
   });
+
+  test('renders blue #0284C7 SVG edges and directional scale action when only SCALE_DOWN_CANDIDATE triggers', () => {
+    const { container } = render(
+      <AIPipelineFlowCanvas
+        selectedService="ecommerce-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={3}
+        prediction={{
+          status: 'RISK_DETECTED',
+          prediction_type: 'SCALE_DOWN_CANDIDATE',
+          risk_score: 0.85,
+          risk_outputs: { SCALE_DOWN_CANDIDATE: 0.85 },
+          thresholds: { SCALE_DOWN_CANDIDATE: 0.7 },
+        }}
+        pipelineContext={{
+          openServiceIncidentsCount: 1,
+          latestIncident: {
+            id: 'inc-opt-1',
+            incident_type: 'SCALE_DOWN_CANDIDATE',
+            title: 'Tài nguyên làm việc dư thừa - Có thể thu hẹp on ecommerce-store-app',
+            severity: 'LOW',
+            status: 'OPEN',
+          },
+          latestRecommendation: {
+            action: 'SCALE_REPLICAS',
+            action_parameters: { target_replicas: 2, current_replicas: 3 },
+            reasoning: 'Chỉ số tải thấp kéo dài; thu hẹp số lượng replica về 2',
+          },
+          recoveryStats: { totalActions: 12, succeededCount: 5, failedCount: 7, runningCount: 0, verifyingCount: 0 },
+          actionTimeline: [],
+        }}
+      />
+    );
+
+    const redEdges = container.querySelectorAll('svg path[stroke="#EF4444"][stroke-width="2.5"], svg circle[fill="#EF4444"]');
+    const blueEdges = container.querySelectorAll('svg path[stroke="#0284C7"]');
+    expect(redEdges.length).toBe(0);
+    expect(blueEdges.length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/Thu hẹp bản sao Pod \(→ 2\)/i)).toBeInTheDocument();
+  });
 });

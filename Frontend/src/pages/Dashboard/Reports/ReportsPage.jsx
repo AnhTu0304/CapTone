@@ -1052,7 +1052,6 @@ export const ReportsPage = () => {
             className="dash-card"
             style={{
               padding: '16px 18px',
-              borderTop: `3px solid ${card.color}`,
               backgroundColor: '#FFFFFF',
               borderRadius: '12px',
               border: '1px solid #E2E8F0',

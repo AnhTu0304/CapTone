@@ -17,6 +17,15 @@ from app.schemas.rca import (
 )
 
 
+def _canonicalize_action_name(raw_action: str | None) -> str:
+    norm = str(raw_action or "").upper().strip().replace("-", "_").replace(" ", "_")
+    if norm in {"CLEANUP_TEMP_FILES", "CLEANUP_TEMPORARY_FILES"}:
+        return "CLEANUP_STORAGE"
+    if norm in {"BLOCK_IP_TEMP", "BLOCK_IP", "IP_BLOCK"}:
+        return "TEMPORARY_IP_BLOCK"
+    return norm
+
+
 def _extract_latest_failure_detail(action_history: ActionHistoryContext | None) -> str | None:
     if not action_history or not action_history.history:
         return None
@@ -95,6 +104,20 @@ def _build_manual_playbook(
             f"1. Xác thực WiredTiger Cache '{pod_ref}': Chạy 'kubectl exec -it {ns_flag}{pod_ref} -- mongosh --eval \"db.serverStatus().wiredTiger.cache\"' để kiểm tra dung lượng cache đang sử dụng.",
             f"2. Giám sát an toàn: Mức RAM ~96% là bộ nhớ đệm tự nhiên để tăng tốc độ đọc ghi đĩa; hệ thống đang hoạt động tối ưu và ổn định.",
             "3. Duy trì hoạt động: Giữ nguyên trạng thái vận hành, tuyệt đối không can thiệp khởi động lại để tránh làm mất vùng đệm dữ liệu.",
+        ]
+
+    if cause == "probe_configuration_error":
+        return [
+            f"1. Kiểm tra thông số Readiness/Liveness Probe hiện tại{tried_summary}: Chạy 'kubectl describe pod {ns_flag}{pod_ref}' hoặc 'kubectl get {wl_kind}/{wl_ref} {ns_flag}-o yaml' để xem timeoutSeconds, initialDelaySeconds và path.{err_note}",
+            f"2. Nới ngưỡng Probe cho khớp thực tế ứng dụng: Tăng timeoutSeconds (tối thiểu 3-5s), initialDelaySeconds (>= 10-15s) và failureThreshold (>= 3) trong Deployment '{wl_ref}'.",
+            "3. Xác nhận hết false-positive: Theo dõi K8s Events không còn cảnh báo 'Probe failed' và bấm 'Xác Nhận & Đóng Sự Cố'.",
+        ]
+
+    if cause == "network_degradation":
+        return [
+            f"1. Kiểm tra tình trạng mạng Node & CNI{tried_summary}: Chạy 'kubectl get nodes -o wide' và 'kubectl get pods -n kube-system' để kiểm tra NetworkUnavailable/CoreDNS/CNI.{err_note}",
+            f"2. Kiểm tra NetworkPolicy & kết nối giữa các Node: Chạy 'kubectl get networkpolicy {ns_flag}' và test ping/DNS từ '{pod_ref}'.",
+            f"3. Điều phối hoặc khôi phục mạng: Nếu Node '{target_node or 'host'}' mất mạng, thực hiện Drain sang '{recommended_dest_node or 'Node khỏe khác'}' và xác nhận đóng sự cố.",
         ]
 
     if cause == "dependency_failure":
@@ -202,7 +225,26 @@ class RecommendationAgent:
         elif cause == "unstable_pod":
             action = "REPLACE_POD" if kubernetes.restart_count >= 3 else "RESTART_POD"
             reason = "Pod bị ảnh hưởng đang ở trạng thái không khỏe mạnh hoặc liên tục khởi động lại"
-        elif cause in {"traffic_overload", "cpu_saturation", "insufficient_replicas", "service_degradation"}:
+        elif cause == "insufficient_replicas":
+            avail_rep = kubernetes.available_replicas
+            if kubernetes.deployment and kubernetes.deployment.available_replicas is not None:
+                avail_rep = kubernetes.deployment.available_replicas
+            node_assessment = TwoTierScalingEngine().node_validator.validate(kubernetes.nodes or [])
+            if kubernetes.nodes and node_assessment.cluster_resource_exhausted:
+                action = "NO_ACTION"
+                reason = (
+                    f"Phát hiện thiếu hụt bản sao Pod ({avail_rep if avail_rep is not None else '?'}/{desired_rep or '?'}); "
+                    f"tuy nhiên cụm Node không còn đủ tài nguyên cấp phát ({node_assessment.reason}). Tạm ngưng Scale tự động để tránh tạo Pod Pending."
+                )
+            else:
+                action = "SCALE_REPLICAS"
+                desired_base = desired_rep if (desired_rep is not None and desired_rep >= 2) else 2
+                target_replicas = min(5, max(desired_base, (avail_rep or 0) + 1))
+                reason = (
+                    f"Số lượng Pod sẵn sàng ({avail_rep if avail_rep is not None else 'thiếu'}/{desired_rep or target_replicas}) thấp hơn mong muốn; "
+                    f"đề xuất SCALE_REPLICAS lên {target_replicas} bản sao để khôi phục năng lực phục vụ."
+                )
+        elif cause in {"traffic_overload", "cpu_saturation", "service_degradation"}:
             if desired_rep is not None and desired_rep >= 1:
                 base_rep = desired_rep
             elif metrics and (getattr(metrics, "replica_count", None) or 0) >= 1:
@@ -285,6 +327,28 @@ class RecommendationAgent:
             else:
                 action = "REPLACE_POD"
                 reason = "Pod gặp lỗi lập lịch (Scheduling Failure); đề xuất tạo lại Pod để Kubernetes Scheduler phân bổ lại"
+        elif cause == "probe_configuration_error":
+            action = "NO_ACTION"
+            reason = (
+                "Phát hiện lỗi cấu hình Liveness/Readiness Probe quá chặt trong YAML (ứng dụng và tài nguyên vẫn khỏe); "
+                "tuyệt đối không tự restart/replace Pod để tránh lặp vô ích, chuyển kỹ sư điều chỉnh Probe."
+            )
+        elif cause == "network_degradation":
+            has_node_net_issue = bool(
+                kubernetes_analysis and kubernetes_analysis.target_node_pressure and kubernetes_analysis.recommended_destination_node
+            )
+            if has_node_net_issue and not (kubernetes_analysis and kubernetes_analysis.is_primary_database):
+                action = "DRAIN_NODE"
+                reason = (
+                    f"Node '{kubernetes_analysis.target_node_name or 'hiện tại'}' gặp lỗi NetworkUnavailable; "
+                    f"đề xuất di tản workload (DRAIN_NODE) sang Node khỏe '{kubernetes_analysis.recommended_destination_node}'."
+                )
+            else:
+                action = "NO_ACTION"
+                reason = (
+                    "Phát hiện suy giảm kết nối mạng nội bộ cụm Kubernetes; không tự restart container, "
+                    "chuyển qua Audit để kỹ sư kiểm tra CNI/DNS/NetworkPolicy hoặc lưu lượng nguồn."
+                )
 
         # History may explain/support the action selected from current evidence,
         # but must never replace that action merely because it succeeded once.
@@ -317,9 +381,14 @@ class RecommendationAgent:
         # ========================================================
         # BẬC THANG CẤP 2: Khi RESTART_POD thất bại hậu kiểm -> RCA lại & Leo thang lên REPLACE_POD
         # ========================================================
-        blocked_set = set(action_history.blocked_actions) if action_history else set()
+        blocked_set = (
+            {_canonicalize_action_name(a) for a in (action_history.blocked_actions or []) if a}
+            if action_history
+            else set()
+        )
         consecutive_failures = action_history.consecutive_failures if action_history else 0
-        prev_act_norm = (previous_action or "").upper().strip().replace(" ", "_")
+        prev_act_norm = _canonicalize_action_name(previous_action)
+        local_cb_tripped = False
         # Miễn rào chắn lịch sử SCALE_REPLICAS/RESTART_POD/REPLACE_POD nếu hành động phù hợp là ROLLBACK_DEPLOYMENT chưa từng thử
         is_untried_rollback = (
             action == "ROLLBACK_DEPLOYMENT"
@@ -402,6 +471,57 @@ class RecommendationAgent:
                     "Dừng tự động hóa (NO_ACTION) để thu thập thêm dữ liệu hoặc chuyển giao kỹ sư vận hành xử lý theo Playbook."
                 )
         elif (
+            cause == "storage_exhaustion"
+            and ("CLEANUP_STORAGE" in blocked_set or (prev_act_norm == "CLEANUP_STORAGE" and previous_action_result in {"FAILED", "PARTIAL"}))
+            and not explicit_cb_early
+        ):
+            direct_cleanup_err = any(
+                token in f"{getattr(item, 'failure_reason', '') or ''} {getattr(item, 'verification_result', '') or ''}".lower()
+                for item in (action_history.history if action_history else [])
+                if _canonicalize_action_name(getattr(item, "action", None)) == "CLEANUP_STORAGE"
+                for token in ("403", "forbidden", "not found", "timeout", "unsupported", "disallowed")
+            )
+            ev_texts = [
+                str(e).lower()
+                for e in (getattr(conclusion, "evidence", None) or getattr(conclusion, "evidence_for", None) or [])
+            ]
+            has_pvc_exhaustion = any("pvc" in t or "persistentvolume" in t for t in ev_texts) or bool(
+                getattr(kubernetes, "has_local_storage", False)
+            )
+            is_stateful = bool(getattr(kubernetes, "workload_type", None) and kubernetes.workload_type.lower() == "statefulset")
+            if not direct_cleanup_err and not has_pvc_exhaustion and not is_stateful and "REPLACE_POD" not in blocked_set:
+                action = "REPLACE_POD"
+                reason = (
+                    "Hành động dọn dẹp lưu trữ (CLEANUP_STORAGE) ở Cấp 1 chưa hạ được dung lượng ổ đĩa; "
+                    "hệ thống Re-RCA và chuyển sang thay thế Pod (REPLACE_POD) để cấp lại container/emptyDir sạch."
+                )
+            else:
+                action = "NO_ACTION"
+                local_cb_tripped = True
+                reason = (
+                    "Hành động dọn dẹp lưu trữ (CLEANUP_STORAGE) thất bại hoặc ổ đĩa PVC/StatefulSet không thể thu hồi tự động; "
+                    "kích hoạt Cầu dao an toàn (Circuit Breaker - NO_ACTION) để kỹ sư kiểm tra dung lượng lưu trữ."
+                )
+        elif (
+            not is_untried_rollback
+            and cause == "insufficient_replicas"
+            and "SCALE_REPLICAS" in blocked_set
+            and not explicit_cb_early
+        ):
+            if has_observed_unhealthy_pod and "REPLACE_POD" not in blocked_set:
+                action = "REPLACE_POD"
+                reason = (
+                    "Mở rộng bản sao (SCALE_REPLICAS) thất bại nhưng Re-RCA phát hiện có Pod đang bất ổn/NotReady; "
+                    "chuyển sang thay thế Pod lỗi (REPLACE_POD) thay vì khởi động lại Pod đang chạy khỏe."
+                )
+            else:
+                action = "NO_ACTION"
+                local_cb_tripped = True
+                reason = (
+                    "Không thể mở rộng bản sao (SCALE_REPLICAS bị khóa/thất bại) và không có Pod lỗi cần thay thế; "
+                    "kích hoạt Cầu dao an toàn (Circuit Breaker - NO_ACTION) để tránh restart nhầm Pod đang phục vụ."
+                )
+        elif (
             not is_untried_rollback
             and "SCALE_REPLICAS" in blocked_set
             and "RESTART_POD" not in blocked_set
@@ -415,7 +535,7 @@ class RecommendationAgent:
             )
 
         # Reassess an unsuccessful or partially successful non-escalated action (e.g., SCALE_REPLICAS).
-        elif not is_untried_rollback and previous_action_result in {"FAILED", "PARTIAL"} and action == previous_action:
+        elif not is_untried_rollback and previous_action_result in {"FAILED", "PARTIAL"} and action == prev_act_norm:
             hist_items = list(action_history.history) if action_history else []
             if any(getattr(item, "executed_at", None) for item in hist_items):
                 hist_items.sort(key=lambda item: str(getattr(item, "executed_at", "") or ""), reverse=True)
@@ -516,13 +636,20 @@ class RecommendationAgent:
                         "nhưng nhiều tín hiệu mới ủng hộ mạnh mẽ hành động này trong điều kiện mới)"
                     )
 
-        # Safeguard: Dependency failure or Database cache utilization must NEVER be escalated to restart/replace/scale target
-        if cause in {"dependency_failure", "database_cache_utilization"}:
+        # Safeguard: Dependency failure, Database cache, or Probe config error must NEVER be escalated to restart/replace/scale target
+        if cause in {"dependency_failure", "database_cache_utilization", "probe_configuration_error"}:
+            action = "NO_ACTION"
+            if cause == "database_cache_utilization":
+                reason = "Mức RAM cao (~96%) là bộ nhớ đệm WiredTiger chuẩn của MongoDB. Duy trì giám sát an toàn, không can thiệp hạ tầng để đảm bảo tính sẵn sàng của cơ sở dữ liệu."
+            elif cause == "probe_configuration_error":
+                reason = "Cấu hình Health Probe quá chặt trong Deployment YAML (ứng dụng vẫn khỏe); giữ nguyên Pod (NO_ACTION) và hướng dẫn kỹ sư nới timeoutSeconds/initialDelaySeconds."
+            else:
+                reason = "Phát hiện lỗi dịch vụ phụ thuộc thượng nguồn (Dependency Failure); không thực hiện can thiệp tự động (Restart/Replace/Scale) trên workload này để bảo vệ an toàn hệ thống."
+        elif cause == "network_degradation" and action in {"RESTART_POD", "REPLACE_POD", "RESTART_DEPLOYMENT", "SCALE_REPLICAS"}:
             action = "NO_ACTION"
             reason = (
-                "Mức RAM cao (~96%) là bộ nhớ đệm WiredTiger chuẩn của MongoDB. Duy trì giám sát an toàn, không can thiệp hạ tầng để đảm bảo tính sẵn sàng của cơ sở dữ liệu."
-                if cause == "database_cache_utilization"
-                else "Phát hiện lỗi dịch vụ phụ thuộc thượng nguồn (Dependency Failure); không thực hiện can thiệp tự động (Restart/Replace/Scale) trên workload này để bảo vệ an toàn hệ thống."
+                "Phát hiện suy giảm kết nối mạng tầng cụm/Node; không thực hiện restart/replace/scale container ứng dụng, "
+                "chuyển qua Audit để kiểm tra CNI/DNS/NetworkPolicy hoặc lưu lượng nguồn."
             )
         elif cause == "underutilized":
             is_daemonset = (
@@ -576,7 +703,7 @@ class RecommendationAgent:
             exit_code_137 = kubernetes_analysis.exit_code_137_detected
             node_pressure = kubernetes_analysis.target_node_pressure
 
-        circuit_breaker_tripped = False
+        circuit_breaker_tripped = local_cb_tripped
         latest_err = _extract_latest_failure_detail(action_history)
         detail_suffix = f" Lỗi gần nhất: {latest_err}." if latest_err else ""
         cause_label_vi = getattr(conclusion, "cause_label_vi", None) or RootCauseAnalysisAgent.CAUSE_LABELS_VI.get(cause, getattr(conclusion, "cause_label", cause))
@@ -645,6 +772,7 @@ class RecommendationAgent:
                 )
             elif action in blocked_set:
                 blocked_name = action
+                circuit_breaker_tripped = True
                 action = "NO_ACTION"
                 reason = (
                     f"Hành động '{blocked_name}' tạm khóa do đã thất bại trước đó. "

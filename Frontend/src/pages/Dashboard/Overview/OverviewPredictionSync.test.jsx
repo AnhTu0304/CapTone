@@ -1,4 +1,4 @@
-import { mergePolledPredictions } from './index';
+import { mergePolledPredictions, resolveScaleActionLabel } from './index';
 
 describe('mergePolledPredictions', () => {
   test('preserves newer WebSocket HEALTHY live-norm predictions against stale DB RISK_DETECTED rows', () => {
@@ -92,5 +92,52 @@ describe('mergePolledPredictions', () => {
 
     const merged = mergePolledPredictions(prevList, dbList);
     expect(merged).toBe(prevList);
+  });
+});
+
+describe('resolveScaleActionLabel', () => {
+  const mockT = (key) =>
+    ({
+      'overview.actions.SCALE_UP': 'Tăng bản sao Pod',
+      'overview.actions.SCALE_DOWN': 'Thu nhỏ bản sao Pod',
+      'overview.actions.SCALE_KEEP': 'Giữ nguyên bản sao Pod',
+      'overview.actions.SCALE_REPLICAS': 'Điều chỉnh bản sao Pod',
+    }[key] || key);
+
+  test('never labels a 2 -> 2 no-op as Tăng bản sao Pod solely because policy_name is POL-SCALE-OUT-TRAFFIC', () => {
+    const step11 = resolveScaleActionLabel(
+      {
+        policy_name: 'POL-SCALE-OUT-TRAFFIC',
+        result: { details: { replicas: 3, current_replicas: 2 } },
+      },
+      'SCALE_REPLICAS',
+      null,
+      mockT
+    );
+    expect(step11.label).toBe('Tăng bản sao Pod (→ 3)');
+
+    const step12 = resolveScaleActionLabel(
+      {
+        policy_name: 'POL-SCALE-OUT-TRAFFIC',
+        reasoning: 'Chỉ số tải ở mức thấp kéo dài; thu hẹp số lượng replica (về 2 replica)',
+        result: { details: { replicas: 2, current_replicas: 3 } },
+      },
+      'SCALE_REPLICAS',
+      step11.nextRep,
+      mockT
+    );
+    expect(step12.label).toBe('Thu nhỏ bản sao Pod (→ 2)');
+
+    const step13 = resolveScaleActionLabel(
+      {
+        policy_name: 'POL-SCALE-OUT-TRAFFIC',
+        reasoning: 'Số lượng Pod sẵn sàng (1/2) thấp hơn mong muốn; đề xuất SCALE_REPLICAS lên 2 bản sao',
+        result: { details: { replicas: 2, current_replicas: 2 } },
+      },
+      'SCALE_REPLICAS',
+      step12.nextRep,
+      mockT
+    );
+    expect(step13.label).toBe('Giữ nguyên bản sao Pod (→ 2)');
   });
 });

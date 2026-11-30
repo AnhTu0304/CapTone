@@ -273,7 +273,6 @@ export const ClustersPage = ({ onNavigate }) => {
           style={{
             backgroundColor: '#FFFFFF',
             border: '1px solid rgba(226, 232, 240, 0.95)',
-            borderTop: '2.5px solid #059669',
             borderRadius: '12px',
             padding: '11px 14px',
             boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)',
@@ -293,7 +292,6 @@ export const ClustersPage = ({ onNavigate }) => {
           style={{
             backgroundColor: '#FFFFFF',
             border: '1px solid rgba(226, 232, 240, 0.95)',
-            borderTop: '2.5px solid #10B981',
             borderRadius: '12px',
             padding: '11px 14px',
             boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)',
@@ -317,7 +315,6 @@ export const ClustersPage = ({ onNavigate }) => {
           style={{
             backgroundColor: '#FFFFFF',
             border: '1px solid rgba(226, 232, 240, 0.95)',
-            borderTop: '2.5px solid #3B82F6',
             borderRadius: '12px',
             padding: '11px 14px',
             boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)',
@@ -339,7 +336,6 @@ export const ClustersPage = ({ onNavigate }) => {
           style={{
             backgroundColor: '#FFFFFF',
             border: '1px solid rgba(226, 232, 240, 0.95)',
-            borderTop: '2.5px solid #8B5CF6',
             borderRadius: '12px',
             padding: '11px 14px',
             boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)',
@@ -474,7 +470,6 @@ export const ClustersPage = ({ onNavigate }) => {
                 backgroundColor: '#FFFFFF',
                 borderRadius: '14px',
                 border: '1px solid #E2E8F0',
-                borderTop: `2.5px solid ${cls.rawAgentStatus === 'ONLINE' ? '#10B981' : cls.rawAgentStatus === 'PENDING' ? '#F59E0B' : '#94A3B8'}`,
                 boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)',
                 transition: 'transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease',
                 cursor: 'pointer',

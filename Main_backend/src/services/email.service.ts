@@ -370,6 +370,8 @@ export class EmailService {
     switch ((stage || '').toUpperCase()) {
       case 'NO_ACTION':
         return 'AI đề xuất NO_ACTION / Cầu dao an toàn (Circuit Breaker) đang ngắt — Hệ thống KHÔNG tự động khởi động lại hay thay đổi hạ tầng, yêu cầu kỹ sư kiểm tra ngay.';
+      case 'INSUFFICIENT_EVIDENCE':
+        return 'AI chưa thu thập đủ bằng chứng xác thực (UNKNOWN / INSUFFICIENT_EVIDENCE) — Hệ thống giữ nguyên hiện trạng (NO_ACTION) và báo về kỹ sư kiểm tra dữ liệu thiếu.';
       case 'NO_POLICY':
         return 'Chưa có Chính sách tự phục hồi (Healing Policy) khớp với hành động đề xuất — Sự cố đang ở trạng thái MỞ và chờ can thiệp.';
       case 'POLICY_DISABLED':

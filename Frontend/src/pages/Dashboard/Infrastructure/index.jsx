@@ -229,7 +229,7 @@ export const InfrastructurePage = () => {
 
       {/* 2. Top Metric Cards */}
       <div className="dash-grid-4" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '12px' }}>
-        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px', borderTop: '2.5px solid #059669' }}>
+        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>{t('infrastructure.kpi.totalNodes')}</span>
             <Layers size={14} color="#059669" />
@@ -247,7 +247,7 @@ export const InfrastructurePage = () => {
           </div>
         </div>
 
-        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px', borderTop: '2.5px solid #3B82F6' }}>
+        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>{t('infrastructure.kpi.totalCpu')}</span>
             <Cpu size={14} color="#3B82F6" />
@@ -263,7 +263,7 @@ export const InfrastructurePage = () => {
           </div>
         </div>
 
-        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px', borderTop: '2.5px solid #10B981' }}>
+        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>{t('infrastructure.kpi.totalRam')}</span>
             <Database size={14} color="#10B981" />
@@ -279,7 +279,7 @@ export const InfrastructurePage = () => {
           </div>
         </div>
 
-        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px', borderTop: '2.5px solid #8B5CF6' }}>
+        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>{t('infrastructure.kpi.podsCapacity')}</span>
             <Box size={14} color="#8B5CF6" />

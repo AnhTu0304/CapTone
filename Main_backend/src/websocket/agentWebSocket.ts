@@ -470,6 +470,9 @@ export function initAgentWebSocket(server: HttpServer): WebSocketServer {
               } else {
                 message = message.split('HTTP response headers:')[0].trim();
               }
+            } else if (/already has (\d+) ready replicas/i.test(message)) {
+              const rep = message.match(/already has (\d+) ready replicas/i)?.[1] || '2';
+              message = `Dịch vụ "${targetSvc}" tại namespace "${targetNs}" đã có sẵn ${rep} bản sao (Replicas) sẵn sàng; giữ nguyên quy mô hiện tại.`;
             } else if (/scaled successfully to (\d+) replicas/i.test(message)) {
               const rep = message.match(/scaled successfully to (\d+) replicas/i)?.[1] || '2';
               message = `Đã điều chỉnh quy mô (SCALE_REPLICAS) dịch vụ "${targetSvc}" sang ${rep} bản sao (Replicas) thành công tại namespace "${targetNs}".`;

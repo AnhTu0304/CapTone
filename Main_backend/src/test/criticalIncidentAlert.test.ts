@@ -1,5 +1,8 @@
-import test, { describe, after, beforeEach } from 'node:test';
+import test, { describe, after, beforeEach, mock } from 'node:test';
 import assert from 'node:assert';
+import { pool } from '../config/database';
+import { IncidentModel } from '../models/incident.model';
+import { AuditService } from '../services/audit.service';
 import { CriticalIncidentNotificationService } from '../services/criticalIncidentNotification.service';
 import { OrganizationAlertSettingsModel, IDefaultAlertRecipient, IOrganizationAlertSettings } from '../models/organizationAlertSettings.model';
 import { EmailService } from '../services/email.service';
@@ -119,6 +122,19 @@ describe('Critical Incident Urgent Alerting & Anti-Spam Cooldown Suite', () => {
     assert.strictEqual(
       CriticalIncidentNotificationService.isEmailAllowedBySettings(allDisabled, 'NO_ACTION', false),
       false
+    );
+    assert.strictEqual(
+      CriticalIncidentNotificationService.isEmailAllowedBySettings(settings, 'INSUFFICIENT_EVIDENCE', false),
+      false,
+      'Khi notify_on_no_action=false, INSUFFICIENT_EVIDENCE cung ton trong thiet lap khong gui mail'
+    );
+    assert.strictEqual(
+      CriticalIncidentNotificationService.isEmailAllowedBySettings(
+        { ...settings, notify_on_no_action: true },
+        'INSUFFICIENT_EVIDENCE',
+        false
+      ),
+      true
     );
   });
 
@@ -245,5 +261,68 @@ describe('Critical Incident Urgent Alerting & Anti-Spam Cooldown Suite', () => {
     assert.ok(sentEmails[1].html.includes('ExitCode 137 OOMKilled'));
 
     EmailService.setTransporterForTesting(null);
+  });
+
+  test('8. notifyIfNeeded chặn LOW mặc định nhưng gửi cảnh báo INSUFFICIENT_EVIDENCE khi allowNonCritical=true', async () => {
+    const origStatus = redisClient.status;
+    (redisClient as any).status = 'disconnected';
+    const insertedNotifs: any[] = [];
+    const queuedEmails: any[] = [];
+
+    mock.method(IncidentModel, 'findById', async (id: string) => ({
+      id,
+      organization_id: 'org-low-1',
+      target_name: 'ecommerce-store-app',
+      incident_type: 'UNKNOWN',
+      root_cause_type: 'UNKNOWN',
+      title: '[Cảnh báo AI] Chưa đủ bằng chứng trên ecommerce-store-app',
+      severity: 'LOW',
+      recommendation_action: 'NO_ACTION',
+      recommendation_reason: 'Thiếu bằng chứng log và K8s events',
+    }) as any);
+    mock.method(OrganizationAlertSettingsModel, 'findOrDefaultByOrgId', async () => ({
+      organization_id: 'org-low-1',
+      critical_email_enabled: true,
+      notify_on_no_action: true,
+      notify_on_healing_failed: true,
+      extra_emails: [],
+      cooldown_minutes: 15,
+    }));
+    mock.method(OrganizationAlertSettingsModel, 'getDefaultRecipientsPreview', async () => [
+      { user_id: 'u-devops-1', email: 'devops@acme.vn', full_name: 'DevOps', role_code: 'DEVOPS' },
+    ]);
+    mock.method(pool, 'query', async (sql: string, params?: any[]) => {
+      if (typeof sql === 'string' && sql.includes('INSERT INTO notifications')) {
+        insertedNotifs.push(params);
+      }
+      return { rows: [], rowCount: 1 } as any;
+    });
+    mock.method(EmailQueue, 'enqueueCriticalIncidentAlert', async (payload: any) => {
+      queuedEmails.push(payload);
+      return 'job-1' as any;
+    });
+    mock.method(AuditService, 'record', async () => ({} as any));
+
+    try {
+      const blockedLow = await CriticalIncidentNotificationService.notifyIfNeeded('inc-low-1', {
+        reasonStage: 'NO_ACTION',
+      });
+      assert.strictEqual(blockedLow.notified, false);
+      assert.strictEqual(blockedLow.reason, 'SEVERITY_NOT_CRITICAL');
+
+      const alertedInsufficient = await CriticalIncidentNotificationService.notifyIfNeeded('inc-low-1', {
+        reasonStage: 'INSUFFICIENT_EVIDENCE',
+        allowNonCritical: true,
+        failureMessage: 'Thiếu dữ liệu Probe configuration',
+      });
+      assert.strictEqual(alertedInsufficient.notified, true);
+      assert.strictEqual(alertedInsufficient.notifiedUsersCount, 1);
+      assert.strictEqual(insertedNotifs.length, 1);
+      assert.strictEqual(queuedEmails.length, 1);
+      assert.strictEqual(queuedEmails[0].reasonStage, 'INSUFFICIENT_EVIDENCE');
+    } finally {
+      mock.restoreAll();
+      (redisClient as any).status = origStatus;
+    }
   });
 });

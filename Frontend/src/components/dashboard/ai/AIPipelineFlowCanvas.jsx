@@ -104,6 +104,53 @@ const translateActionToVi = (rawAction, item = null) => {
     return i18nInstance.t('dashboard:pipeline.actions.NO_ACTION_circuit');
   }
 
+  if (
+    normalizedCode === 'SCALE_REPLICAS' ||
+    normalizedCode === 'SCALE_DOWN' ||
+    normalizedCode === 'SCALE_UP' ||
+    normalizedCode === 'SCALE_IN'
+  ) {
+    const params = item?.action_parameters || item?.params || item?.result?.params || {};
+    const det = item?.result?.details || item?.details || {};
+    const rep = det.replicas ?? params.target_replicas ?? item?.target_replicas;
+    const curRep = det.current_replicas ?? params.current_replicas ?? item?.current_replicas;
+    const scaleDir = String(det.scale_direction || '').toLowerCase();
+    const txt = `${item?.result?.message || ''} ${item?.reason || ''} ${item?.reasoning || ''} ${det.strategy || ''}`.toLowerCase();
+    const hasRep = rep !== undefined && rep !== null && !isNaN(Number(rep));
+    const hasCurRep = curRep !== undefined && curRep !== null && !isNaN(Number(curRep));
+    let dirKey = 'SCALE_REPLICAS';
+    if (hasRep && hasCurRep) {
+      if (Number(rep) < Number(curRep)) dirKey = 'SCALE_DOWN';
+      else if (Number(rep) > Number(curRep)) dirKey = 'SCALE_UP';
+      else dirKey = 'SCALE_KEEP';
+    } else if (
+      normalizedCode === 'SCALE_DOWN' ||
+      normalizedCode === 'SCALE_IN' ||
+      scaleDir === 'down' ||
+      txt.includes('thu hẹp') ||
+      txt.includes('thu nhỏ') ||
+      txt.includes('dư thừa') ||
+      txt.includes('scale down') ||
+      txt.includes('scale_down')
+    ) {
+      dirKey = 'SCALE_DOWN';
+    } else if (
+      normalizedCode === 'SCALE_UP' ||
+      scaleDir === 'up' ||
+      txt.includes('scale up') ||
+      txt.includes('scale_up') ||
+      txt.includes('mở rộng') ||
+      txt.includes('quá tải') ||
+      txt.includes('khôi phục năng lực')
+    ) {
+      dirKey = 'SCALE_UP';
+    } else if (scaleDir === 'unchanged' || det.already_at_target || txt.includes('already has')) {
+      dirKey = 'SCALE_KEEP';
+    }
+    const base = i18nInstance.t(`dashboard:pipeline.actions.${dirKey}`);
+    return hasRep ? `${base} (→ ${Number(rep)})` : base;
+  }
+
   if (isVi && ACTION_DISPLAY_NAMES_VI[normalizedCode]) {
     return ACTION_DISPLAY_NAMES_VI[normalizedCode];
   }
@@ -181,7 +228,9 @@ export const AIPipelineFlowCanvas = ({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isWheelZooming, setIsWheelZooming] = useState(false);
+  const [suppressCameraTransition, setSuppressCameraTransition] = useState(false);
   const wheelTimeoutRef = useRef(null);
+  const cameraSnapTimeoutRef = useRef(null);
   const svgRef = useRef(null);
   const panRafRef = useRef(null);
   const pendingPanRef = useRef(null);
@@ -372,11 +421,13 @@ export const AIPipelineFlowCanvas = ({
   // Tự động đo kích thước khung cha để tự co giãn vừa khít (luôn cập nhật width kể cả khi height=0 ở chế độ mobile height:auto)
   useEffect(() => {
     const syncDimensions = (width, height) => {
-      if (width > 0) {
-        setContainerWidth(width);
+      const nextW = Math.round(width || 0);
+      const nextH = Math.round(height || 0);
+      if (nextW > 0) {
+        setContainerWidth((prev) => (Math.abs(prev - nextW) < 2 ? prev : nextW));
       }
-      if (height > 0) {
-        setContainerHeight(height);
+      if (nextH > 0) {
+        setContainerHeight((prev) => (Math.abs(prev - nextH) < 2 ? prev : nextH));
         setHasMeasuredContainer(true);
       }
     };
@@ -856,7 +907,7 @@ export const AIPipelineFlowCanvas = ({
     if (immediate) {
       setIsWheelZooming(true);
       if (wheelTimeoutRef.current) clearTimeout(wheelTimeoutRef.current);
-      wheelTimeoutRef.current = setTimeout(() => setIsWheelZooming(false), 120);
+      wheelTimeoutRef.current = setTimeout(() => setIsWheelZooming(false), 180);
     }
 
     cameraRef.current = { ...cam, zoom: nextZoom, pan: nextPan };
@@ -999,10 +1050,27 @@ export const AIPipelineFlowCanvas = ({
     if (!hasMeasuredContainer || !showExtendedPipeline) return;
     if (hasUserMovedCameraRef.current) return;
     const { nextZoom, nextPan } = computeFocusTransform(activeViewMode, activeDiagram);
+    const curCam = cameraRef.current;
+    if (
+      Math.abs(nextZoom - (curCam.zoom ?? 1)) <= 0.002 &&
+      Math.abs(nextPan.x - (curCam.pan?.x ?? 0)) <= 0.5 &&
+      Math.abs(nextPan.y - (curCam.pan?.y ?? 0)) <= 0.5
+    ) {
+      return;
+    }
+    setSuppressCameraTransition(true);
+    if (cameraSnapTimeoutRef.current) clearTimeout(cameraSnapTimeoutRef.current);
+    cameraSnapTimeoutRef.current = setTimeout(() => setSuppressCameraTransition(false), 60);
     setZoom(nextZoom);
     setPan(nextPan);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasMeasuredContainer, containerWidth, containerHeight, autoScale, activeViewMode, activeDiagram, showExtendedPipeline, topSafePadding]);
+
+  useEffect(() => {
+    return () => {
+      if (cameraSnapTimeoutRef.current) clearTimeout(cameraSnapTimeoutRef.current);
+    };
+  }, []);
 
   // Tọa độ bố cục chuẩn: giữ cố định Y_SHIFT = 162 để khi mở/gập Rule Engine toàn bộ sơ đồ không bị nhảy vị trí!
   const Y_SHIFT = showExtendedPipeline ? 162 : 0;
@@ -1288,10 +1356,20 @@ export const AIPipelineFlowCanvas = ({
         !isAutoActionDone &&
         autoActionStatus !== 'FAILED'));
   const isHitlActive = isAgentConnected && pendingApprovalsCount > 0;
+  const isAutoActionFailed =
+    isAgentConnected &&
+    !isHitlActive &&
+    !isCircuitBreakerTripped &&
+    openServiceIncidentsCount > 0 &&
+    autoActionStatus === 'FAILED' &&
+    ['AUTO', 'AUTOMATIC', 'AUTONOMOUS', ''].includes(
+      String(latestAutoAction?.execution_mode || '').toUpperCase()
+    );
   const isAutoActionActive =
     !isHitlActive &&
     (isAutoActionInProgress ||
-      (!isCircuitBreakerTripped && openServiceIncidentsCount > 0 && isAutoActionDone));
+      (!isCircuitBreakerTripped && openServiceIncidentsCount > 0 && isAutoActionDone) ||
+      isAutoActionFailed);
   const isVerifyingInProgress =
     isAgentConnected && (recoveryStats.runningCount > 0 || recoveryStats.verifyingCount > 0);
   const isAutoActive = isAutoActionActive;
@@ -2519,8 +2597,8 @@ export const AIPipelineFlowCanvas = ({
               width: '8px',
               height: '8px',
               borderRadius: '50%',
-              backgroundColor: isRiskDetected ? '#EF4444' : '#10B981',
-              boxShadow: `0 0 8px ${isRiskDetected ? 'rgba(239, 68, 68, 0.6)' : 'rgba(16, 185, 129, 0.6)'}`,
+              backgroundColor: isRiskDetected ? (isScaleDownOnlyRisk ? '#0284C7' : '#EF4444') : '#10B981',
+              boxShadow: `0 0 8px ${isRiskDetected ? (isScaleDownOnlyRisk ? 'rgba(2, 132, 199, 0.6)' : 'rgba(239, 68, 68, 0.6)') : 'rgba(16, 185, 129, 0.6)'}`,
             }}
           />
           <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#1E293B' }}>
@@ -2554,7 +2632,7 @@ export const AIPipelineFlowCanvas = ({
             ? `translate(-50%, -50%) translate3d(${pan.x}px, ${pan.y}px, 0) scale(${effectiveScale})`
             : `translateX(-50%) translate3d(${pan.x}px, ${pan.y}px, 0) scale(${effectiveScale})`,
           transformOrigin: isFullScreen ? 'center center' : 'top center',
-          transition: isDragging || isWheelZooming ? 'none' : 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1)',
+          transition: isDragging || isWheelZooming || suppressCameraTransition ? 'none' : 'transform 0.24s cubic-bezier(0.22, 1, 0.36, 1)',
           willChange: isDragging || isWheelZooming ? 'transform' : 'auto',
           pointerEvents: 'auto',
         }}
@@ -2698,13 +2776,13 @@ export const AIPipelineFlowCanvas = ({
               <path
                 d={edge.pathD}
                 fill="none"
-                stroke={edge.isTriggered ? '#EF4444' : '#CBD5E1'}
+                stroke={edge.isTriggered ? (edge.color || '#EF4444') : '#CBD5E1'}
                 strokeWidth={edge.isTriggered ? 2.5 : 1.8}
                 strokeLinecap="round"
                 strokeDasharray={edge.isTriggered ? 'none' : '4 2'}
               />
               {edge.isTriggered && (
-                <circle r="4" fill="#EF4444">
+                <circle r="4" fill={edge.color || '#EF4444'}>
                   <animateMotion
                     path={edge.pathD}
                     dur="1.8s"
@@ -2724,13 +2802,13 @@ export const AIPipelineFlowCanvas = ({
                   <path
                     d={edge.pathD}
                     fill="none"
-                    stroke={edge.isTriggered ? '#EF4444' : '#CBD5E1'}
+                    stroke={edge.isTriggered ? (edge.color || '#EF4444') : '#CBD5E1'}
                     strokeWidth={edge.isTriggered ? 2.5 : 1.6}
                     strokeLinecap="round"
                     strokeDasharray={edge.isTriggered ? 'none' : '4 3'}
                   />
                   {edge.isTriggered && (
-                    <circle r="4" fill="#EF4444">
+                    <circle r="4" fill={edge.color || '#EF4444'}>
                       <animateMotion path={edge.pathD} dur="1.7s" repeatCount="indefinite" />
                     </circle>
                   )}
@@ -3004,7 +3082,6 @@ export const AIPipelineFlowCanvas = ({
               backgroundColor: '#FFFFFF',
               borderRadius: '14px',
               border: `1.5px solid ${hoveredNode === 'compact-telemetry' ? '#10B981' : warningMetricsCount > 0 ? '#FCA5A5' : '#CBD5E1'}`,
-              borderTop: `3px solid ${isAgentConnected ? (warningMetricsCount > 0 ? '#F59E0B' : '#10B981') : '#CBD5E1'}`,
               boxShadow: hoveredNode === 'compact-telemetry' ? '0 10px 24px rgba(16, 185, 129, 0.16)' : '0 4px 14px rgba(15, 23, 42, 0.06)',
               padding: '12px 13px',
               boxSizing: 'border-box',
@@ -3352,9 +3429,8 @@ export const AIPipelineFlowCanvas = ({
               height: `${RIGHT_COMPACT_H}px`,
               backgroundColor: '#FFFFFF',
               borderRadius: '14px',
-              border: `1.5px solid ${hoveredNode === 'compact-risks' ? '#EF4444' : triggeredRisksList.length > 0 ? '#FCA5A5' : '#CBD5E1'}`,
-              borderTop: `3px solid ${!isAgentConnected ? '#CBD5E1' : triggeredRisksList.length > 0 ? '#EF4444' : '#10B981'}`,
-              boxShadow: triggeredRisksList.length > 0 ? '0 8px 20px rgba(239, 68, 68, 0.14)' : '0 4px 14px rgba(15, 23, 42, 0.06)',
+              border: `1.5px solid ${hoveredNode === 'compact-risks' ? (isScaleDownOnlyRisk ? '#0284C7' : '#EF4444') : triggeredRisksList.length > 0 ? (isScaleDownOnlyRisk ? '#7DD3FC' : '#FCA5A5') : '#CBD5E1'}`,
+              boxShadow: triggeredRisksList.length > 0 ? (isScaleDownOnlyRisk ? '0 8px 20px rgba(2, 132, 199, 0.14)' : '0 8px 20px rgba(239, 68, 68, 0.14)') : '0 4px 14px rgba(15, 23, 42, 0.06)',
               padding: '12px 14px',
               boxSizing: 'border-box',
               display: 'flex',
@@ -3365,34 +3441,34 @@ export const AIPipelineFlowCanvas = ({
               transition: 'border-color 0.15s, box-shadow 0.15s',
             }}
           >
-            <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: triggeredRisksList.length > 0 ? '#EF4444' : '#10B981', border: '2px solid #FFFFFF', zIndex: 15 }} />
-            <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: triggeredRisksList.length > 0 ? '#EF4444' : '#94A3B8', border: '2px solid #FFFFFF', zIndex: 15 }} />
+            <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: triggeredRisksList.length > 0 ? (isScaleDownOnlyRisk ? '#0284C7' : '#EF4444') : '#10B981', border: '2px solid #FFFFFF', zIndex: 15 }} />
+            <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: triggeredRisksList.length > 0 ? (isScaleDownOnlyRisk ? '#0284C7' : '#EF4444') : '#94A3B8', border: '2px solid #FFFFFF', zIndex: 15 }} />
             <div>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '4px' }}>
-                <span style={{ fontSize: '0.625rem', fontWeight: 800, color: triggeredRisksList.length > 0 ? '#DC2626' : '#059669' }}>{t('pipeline.canvas.risks.profileHeader')}</span>
-                <span style={{ fontSize: '0.62rem', fontWeight: 800, padding: '1px 6px', borderRadius: '999px', backgroundColor: !isAgentConnected ? '#F1F5F9' : triggeredRisksList.length > 0 ? '#FEE2E2' : '#ECFDF5', color: !isAgentConnected ? '#64748B' : triggeredRisksList.length > 0 ? '#DC2626' : '#059669' }}>
+                <span style={{ fontSize: '0.625rem', fontWeight: 800, color: triggeredRisksList.length > 0 ? (isScaleDownOnlyRisk ? '#0369A1' : '#DC2626') : '#059669' }}>{t('pipeline.canvas.risks.profileHeader')}</span>
+                <span style={{ fontSize: '0.62rem', fontWeight: 800, padding: '1px 6px', borderRadius: '999px', backgroundColor: !isAgentConnected ? '#F1F5F9' : triggeredRisksList.length > 0 ? (isScaleDownOnlyRisk ? '#E0F2FE' : '#FEE2E2') : '#ECFDF5', color: !isAgentConnected ? '#64748B' : triggeredRisksList.length > 0 ? (isScaleDownOnlyRisk ? '#0369A1' : '#DC2626') : '#059669' }}>
                   {!isAgentConnected ? 'Offline' : triggeredRisksList.length > 0 ? t('pipeline.canvas.risks.warningCount', { count: triggeredRisksList.length }) : t('pipeline.canvas.risks.safe')}
                 </span>
               </div>
               <div style={{ fontSize: '0.84rem', fontWeight: 800, color: '#0F172A' }}>{t('pipeline.canvas.risks.title')}</div>
             </div>
-            <div style={{ padding: '8px 10px', borderRadius: '10px', backgroundColor: triggeredRisksList.length > 0 ? '#FEF2F2' : '#F8FAFC', border: triggeredRisksList.length > 0 ? '1px solid #FECACA' : '1px solid #E2E8F0' }}>
+            <div style={{ padding: '8px 10px', borderRadius: '10px', backgroundColor: triggeredRisksList.length > 0 ? (isScaleDownOnlyRisk ? '#F0F9FF' : '#FEF2F2') : '#F8FAFC', border: triggeredRisksList.length > 0 ? (isScaleDownOnlyRisk ? '1px solid #BAE6FD' : '1px solid #FECACA') : '1px solid #E2E8F0' }}>
               <div style={{ fontSize: '0.6rem', fontWeight: 700, color: '#64748B' }}>{t('pipeline.canvas.risks.highestNow')}</div>
               <div style={{ fontSize: '0.74rem', fontWeight: 800, color: '#0F172A', marginTop: '2px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                 {isAgentConnected ? topRiskEval?.title || t('pipeline.canvas.risks.stable') : t('pipeline.canvas.risks.disconnected')}
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '5px' }}>
                 <div style={{ flex: 1, height: '5px', backgroundColor: '#E2E8F0', borderRadius: '3px', overflow: 'hidden' }}>
-                  <div style={{ width: `${Math.min(100, Math.round((topRiskEval?.riskInfo?.prob || 0) * 100))}%`, height: '100%', backgroundColor: topRiskEval?.riskInfo?.isTriggered ? '#EF4444' : '#10B981' }} />
+                  <div style={{ width: `${Math.min(100, Math.round((topRiskEval?.riskInfo?.prob || 0) * 100))}%`, height: '100%', backgroundColor: topRiskEval?.riskInfo?.isTriggered ? (topRiskEval?.riskKey === 'SCALE_DOWN_CANDIDATE' ? '#0284C7' : '#EF4444') : '#10B981' }} />
                 </div>
-                <span style={{ fontSize: '0.74rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: topRiskEval?.riskInfo?.isTriggered ? '#DC2626' : '#059669' }}>
+                <span style={{ fontSize: '0.74rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: topRiskEval?.riskInfo?.isTriggered ? (topRiskEval?.riskKey === 'SCALE_DOWN_CANDIDATE' ? '#0369A1' : '#DC2626') : '#059669' }}>
                   {topRiskEval?.riskInfo?.probPercent || '0%'}
                 </span>
               </div>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '7px', borderTop: '1px solid #F1F5F9', fontSize: '0.68rem', fontWeight: 800, color: triggeredRisksList.length > 0 ? '#DC2626' : '#059669' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '7px', borderTop: '1px solid #F1F5F9', fontSize: '0.68rem', fontWeight: 800, color: triggeredRisksList.length > 0 ? (isScaleDownOnlyRisk ? '#0369A1' : '#DC2626') : '#059669' }}>
               <span>{t('pipeline.canvas.risks.clickToExpand')}</span>
-              <span style={{ padding: '1px 7px', borderRadius: '999px', backgroundColor: triggeredRisksList.length > 0 ? '#FEF2F2' : '#ECFDF5', border: triggeredRisksList.length > 0 ? '1px solid #FECACA' : '1px solid #A7F3D0' }}>+7</span>
+              <span style={{ padding: '1px 7px', borderRadius: '999px', backgroundColor: triggeredRisksList.length > 0 ? (isScaleDownOnlyRisk ? '#F0F9FF' : '#FEF2F2') : '#ECFDF5', border: triggeredRisksList.length > 0 ? (isScaleDownOnlyRisk ? '1px solid #BAE6FD' : '1px solid #FECACA') : '1px solid #A7F3D0' }}>+7</span>
             </div>
           </div>
         )}
@@ -3446,7 +3522,7 @@ export const AIPipelineFlowCanvas = ({
                   width: '12px',
                   height: '12px',
                   borderRadius: '50%',
-                  backgroundColor: isRcaVisualGlow ? '#EF4444' : isPipelineCalmCooldown ? '#94A3B8' : '#7C3AED',
+                  backgroundColor: isRcaVisualGlow ? (isScaleDownOptimization ? '#0284C7' : '#EF4444') : isPipelineCalmCooldown ? '#94A3B8' : '#7C3AED',
                   border: '2px solid #FFFFFF',
                   boxShadow: '0 0 0 1px #CBD5E1',
                   zIndex: 15,
@@ -4014,10 +4090,12 @@ export const AIPipelineFlowCanvas = ({
                 height: `${AUTO_H}px`,
                 backgroundColor: '#FFFFFF',
                 borderRadius: '12px',
-                border: `1.5px solid ${isAutoActive ? '#10B981' : hoveredNode === 'stage-auto' ? '#34D399' : '#CBD5E1'}`,
-                boxShadow: isAutoActive
-                  ? '0 8px 20px -4px rgba(16, 185, 129, 0.25)'
-                  : '0 3px 10px rgba(15, 23, 42, 0.05)',
+                border: `1.5px solid ${isAutoActionFailed ? '#EF4444' : isAutoActive ? '#10B981' : hoveredNode === 'stage-auto' ? '#34D399' : '#CBD5E1'}`,
+                boxShadow: isAutoActionFailed
+                  ? '0 8px 20px -4px rgba(239, 68, 68, 0.22)'
+                  : isAutoActive
+                    ? '0 8px 20px -4px rgba(16, 185, 129, 0.25)'
+                    : '0 3px 10px rgba(15, 23, 42, 0.05)',
                 display: 'flex',
                 flexDirection: 'column',
                 cursor: onNavigate ? 'pointer' : 'default',
@@ -4052,17 +4130,21 @@ export const AIPipelineFlowCanvas = ({
                     padding: '1px 6px',
                     borderRadius: '999px',
                     backgroundColor:
-                      isAutoActive && autoActionStatus === 'RUNNING'
-                        ? '#DBEAFE'
-                        : isAutoActive
-                          ? '#D1FAE5'
-                          : '#F1F5F9',
+                      isAutoActionFailed
+                        ? '#FEE2E2'
+                        : isAutoActive && autoActionStatus === 'RUNNING'
+                          ? '#DBEAFE'
+                          : isAutoActive
+                            ? '#D1FAE5'
+                            : '#F1F5F9',
                     color:
-                      isAutoActive && autoActionStatus === 'RUNNING'
-                        ? '#1D4ED8'
-                        : isAutoActive
-                          ? '#047857'
-                          : '#64748B',
+                      isAutoActionFailed
+                        ? '#DC2626'
+                        : isAutoActive && autoActionStatus === 'RUNNING'
+                          ? '#1D4ED8'
+                          : isAutoActive
+                            ? '#047857'
+                            : '#64748B',
                   }}
                 >
                   {isAutoActive && autoActionStatus
@@ -4285,7 +4367,6 @@ export const AIPipelineFlowCanvas = ({
                   backgroundColor: '#FFFFFF',
                   borderRadius: '14px',
                   border: `1.5px solid ${hoveredNode === 'compact-branches' ? '#0F766E' : isHitlActive ? '#F59E0B' : isAutoActive ? '#10B981' : '#CBD5E1'}`,
-                  borderTop: `3px solid ${!isAgentConnected ? '#CBD5E1' : isHitlActive ? '#F59E0B' : isAutoActive ? '#10B981' : '#0F766E'}`,
                   boxShadow: hoveredNode === 'compact-branches' ? '0 10px 24px rgba(15, 118, 110, 0.16)' : '0 4px 14px rgba(15, 23, 42, 0.06)',
                   padding: '12px 14px',
                   boxSizing: 'border-box',
@@ -4309,9 +4390,9 @@ export const AIPipelineFlowCanvas = ({
                   <div style={{ fontSize: '0.84rem', fontWeight: 800, color: '#0F172A' }}>{t('pipeline.canvas.branches.compactTitle')}</div>
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '0.7rem' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 8px', borderRadius: '7px', backgroundColor: isAutoActive ? '#ECFDF5' : '#F8FAFC', border: isAutoActive ? '1px solid #A7F3D0' : '1px solid #E2E8F0' }}>
-                    <span style={{ fontWeight: 700, color: '#065F46' }}>{t('pipeline.canvas.branches.compactItem1')}</span>
-                    <span style={{ fontWeight: 700, color: isAutoActive ? '#059669' : '#64748B' }}>{isAutoActive ? t('pipeline.canvas.branches.compactRunning') : t('pipeline.canvas.branches.compactReady')}</span>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 8px', borderRadius: '7px', backgroundColor: isAutoActionFailed ? '#FEF2F2' : isAutoActive ? '#ECFDF5' : '#F8FAFC', border: isAutoActionFailed ? '1px solid #FECACA' : isAutoActive ? '1px solid #A7F3D0' : '1px solid #E2E8F0' }}>
+                    <span style={{ fontWeight: 700, color: isAutoActionFailed ? '#991B1B' : '#065F46' }}>{t('pipeline.canvas.branches.compactItem1')}</span>
+                    <span style={{ fontWeight: 700, color: isAutoActionFailed ? '#DC2626' : isAutoActive ? '#059669' : '#64748B' }}>{isAutoActionFailed ? translateExecutionStatusVi(autoActionStatus) : isAutoActive ? t('pipeline.canvas.branches.compactRunning') : t('pipeline.canvas.branches.compactReady')}</span>
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 8px', borderRadius: '7px', backgroundColor: isHitlActive ? '#FFFBEB' : '#F8FAFC', border: isHitlActive ? '1px solid #FDE68A' : '1px solid #E2E8F0' }}>
                     <span style={{ fontWeight: 700, color: '#92400E' }}>{t('pipeline.canvas.branches.compactItem2')}</span>

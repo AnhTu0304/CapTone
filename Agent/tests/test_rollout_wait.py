@@ -253,3 +253,39 @@ async def test_replace_pod_deletes_unhealthy_pod_when_fault_present(monkeypatch)
     )
     assert captured["data"]["status"] == "COMPLETED"
     assert captured["data"]["details"]["replaced_pod"] == "ecommerce-store-app-65d77db4f4-broken1"
+
+
+@pytest.mark.asyncio
+async def test_scale_replicas_skips_noop_patch_when_already_healthy_at_target():
+    agent = _make_agent()
+    agent.apps_v1.read_namespaced_deployment.return_value = _make_deployment_state(
+        "ecommerce-store-app", "test-lab", 3, 3, 2, 2, 2, 2, 2
+    )
+
+    captured = {}
+
+    async def capture_send(msg):
+        if isinstance(msg, ActionResultMessage):
+            captured["data"] = msg.data.model_dump()
+
+    agent.ws_client.send = AsyncMock(side_effect=capture_send)
+
+    payload = ExecuteActionPayload(
+        type="execute_action",
+        data=ExecuteActionData(
+            action_id="act-scale-noop-2to2",
+            action_type="SCALE_REPLICAS",
+            target_name="ecommerce-store-app",
+            namespace="test-lab",
+            params={"target_replicas": 2},
+        ),
+    )
+    await agent._handle_incoming_ws_message(payload)
+
+    agent.apps_v1.patch_namespaced_deployment_scale.assert_not_called()
+    assert captured["data"]["status"] == "COMPLETED"
+    assert captured["data"]["details"]["replicas"] == 2
+    assert captured["data"]["details"]["current_replicas"] == 2
+    assert captured["data"]["details"]["previous_replicas"] == 2
+    assert captured["data"]["details"]["scale_direction"] == "unchanged"
+    assert captured["data"]["details"]["already_at_target"] is True

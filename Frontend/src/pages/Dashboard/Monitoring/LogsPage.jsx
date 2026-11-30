@@ -506,7 +506,6 @@ export const LogsPage = () => {
   const kpiCardStyle = (accent) => ({
     backgroundColor: '#FFFFFF',
     border: '1px solid rgba(226, 232, 240, 0.95)',
-    borderTop: `2.5px solid ${accent}`,
     borderRadius: '12px',
     padding: '11px 14px',
     boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)',

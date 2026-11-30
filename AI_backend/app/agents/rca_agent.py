@@ -51,6 +51,7 @@ class RootCauseAnalysisAgent:
         "underutilized": "Workload underutilized (scale down opportunity)",
         "probe_configuration_error": "Probe configuration error",
         "network_degradation": "Network degradation",
+        "database_cache_utilization": "Database cache allocation (WiredTiger/Buffer Pool)",
         "unknown": "UNKNOWN",
     }
 
@@ -69,6 +70,7 @@ class RootCauseAnalysisAgent:
         "underutilized": "Tài nguyên dư thừa (Có thể thu hẹp quy mô)",
         "probe_configuration_error": "Lỗi cấu hình kiểm tra probe",
         "network_degradation": "Suy giảm kết nối mạng",
+        "database_cache_utilization": "Bộ nhớ đệm dữ liệu CSDL (WiredTiger Cache)",
         "unknown": "CHƯA XÁC ĐỊNH",
     }
 

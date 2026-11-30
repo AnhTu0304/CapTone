@@ -217,10 +217,22 @@ class KubernetesEventAgent:
                         if _cond_is_true(conds.get("PIDPressure")):
                             target_node_pressure = True
                             findings.append(f"Host node '{target_node_name}' is experiencing PIDPressure")
-                        if _cond_is_true(conds.get("NetworkUnavailable")) or not _cond_is_true(conds.get("Ready", True)) or node.status != "Ready":
+                        if _cond_is_true(conds.get("NetworkUnavailable")):
+                            target_node_pressure = True
+                            causes.add("network_degradation")
+                            findings.append(f"Host node '{target_node_name}' reported NetworkUnavailable condition")
+                        if not _cond_is_true(conds.get("Ready", True)) or node.status != "Ready":
                             target_node_pressure = True
                             findings.append(f"Host node '{target_node_name}' is not Ready ({node.status})")
                         break
+
+            for node in data.nodes:
+                n_conds = node.conditions if isinstance(node.conditions, dict) else node.conditions.model_dump()
+                if _cond_is_true(n_conds.get("NetworkUnavailable")):
+                    causes.add("network_degradation")
+                    if not target_node_name:
+                        target_node_pressure = True
+                        findings.append(f"Cluster node '{node.node_name}' reported NetworkUnavailable condition")
 
             # Identify candidate healthy failover node
             healthy_candidate_nodes: list[NodeInfo] = []

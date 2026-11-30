@@ -1519,7 +1519,6 @@ export const BranchedPipelineSection = ({
           backgroundColor: '#FFFFFF',
           borderRadius: '14px',
           border: `1.5px solid ${flowState.isFlowActive ? '#F87171' : isAgentConnected ? '#94A3B8' : '#CBD5E1'}`,
-          borderTop: `3px solid ${flowState.isFlowActive ? '#EF4444' : isAgentConnected ? '#0F172A' : '#94A3B8'}`,
           boxShadow: flowState.isFlowActive ? '0 8px 22px rgba(239, 68, 68, 0.14)' : '0 4px 14px rgba(15, 23, 42, 0.06)',
           padding: '12px 13px',
           boxSizing: 'border-box',
@@ -1630,7 +1629,7 @@ export const BranchedPipelineSection = ({
           );
         })
       ) : (
-        <div data-testid="d2-telemetry-compact" onMouseDown={(e) => e.stopPropagation()} onClick={onToggleTelemetry} style={{ position: 'absolute', left: `${M_X}px`, top: `${M_COMPACT_Y}px`, width: `${M_W}px`, height: `${M_COMPACT_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${warningMetricItemsCount > 0 ? '#FCA5A5' : '#CBD5E1'}`, borderTop: `3px solid ${warningMetricItemsCount > 0 ? '#F59E0B' : '#10B981'}`, boxShadow: '0 4px 14px rgba(15, 23, 42, 0.06)', padding: '12px 13px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', cursor: 'pointer', zIndex: 12 }}>
+        <div data-testid="d2-telemetry-compact" onMouseDown={(e) => e.stopPropagation()} onClick={onToggleTelemetry} style={{ position: 'absolute', left: `${M_X}px`, top: `${M_COMPACT_Y}px`, width: `${M_W}px`, height: `${M_COMPACT_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${warningMetricItemsCount > 0 ? '#FCA5A5' : '#CBD5E1'}`, boxShadow: '0 4px 14px rgba(15, 23, 42, 0.06)', padding: '12px 13px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', cursor: 'pointer', zIndex: 12 }}>
           <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: '#10B981', border: '2px solid #FFFFFF' }} />
           <div>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '4px' }}>
@@ -1790,7 +1789,6 @@ export const BranchedPipelineSection = ({
             backgroundColor: '#FFFFFF',
             borderRadius: '14px',
             border: `1.5px solid ${isRuleActiveAny ? '#EA580C' : '#FED7AA'}`,
-            borderLeft: `4px solid ${isRuleActiveAny ? '#EA580C' : '#F59E0B'}`,
             boxShadow: isRuleActiveAny ? '0 8px 20px rgba(234, 88, 12, 0.16)' : '0 4px 14px rgba(15, 23, 42, 0.06)',
             padding: '0 16px',
             boxSizing: 'border-box',
@@ -1858,7 +1856,7 @@ export const BranchedPipelineSection = ({
           );
         })
       ) : (
-        <div data-testid="d2-risks-compact" onMouseDown={(e) => e.stopPropagation()} onClick={onToggleRisks} style={{ position: 'absolute', left: `${R_X}px`, top: `${R_COMPACT_Y}px`, width: `${R_W}px`, height: `${R_COMPACT_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${triggeredRiskItemsCount > 0 ? '#FCA5A5' : '#CBD5E1'}`, borderTop: `3px solid ${triggeredRiskItemsCount > 0 ? '#EF4444' : '#10B981'}`, boxShadow: '0 4px 14px rgba(15, 23, 42, 0.06)', padding: '12px 14px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', cursor: 'pointer', zIndex: 12 }}>
+        <div data-testid="d2-risks-compact" onMouseDown={(e) => e.stopPropagation()} onClick={onToggleRisks} style={{ position: 'absolute', left: `${R_X}px`, top: `${R_COMPACT_Y}px`, width: `${R_W}px`, height: `${R_COMPACT_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${triggeredRiskItemsCount > 0 ? '#FCA5A5' : '#CBD5E1'}`, boxShadow: '0 4px 14px rgba(15, 23, 42, 0.06)', padding: '12px 14px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', cursor: 'pointer', zIndex: 12 }}>
           <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: triggeredRiskItemsCount > 0 ? '#EF4444' : '#10B981', border: '2px solid #FFFFFF' }} />
           <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: triggeredRiskItemsCount > 0 ? '#EF4444' : '#94A3B8', border: '2px solid #FFFFFF' }} />
           <div>
@@ -1963,7 +1961,7 @@ export const BranchedPipelineSection = ({
           );
         })
       ) : (
-        <div data-testid="d2-causes-compact" onMouseDown={(e) => e.stopPropagation()} onClick={onToggleCauses} style={{ position: 'absolute', left: `${RC_X}px`, top: `${RC_COMPACT_Y}px`, width: `${RC_W}px`, height: `${RC_COMPACT_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${flowState.isFlowActive && !isCalmAuditCooldown ? (flowState.activeCauseObj?.color || '#7C3AED') : '#CBD5E1'}`, borderTop: `4px solid ${isCalmAuditCooldown ? '#94A3B8' : (flowState.activeCauseObj?.color || '#7C3AED')}`, boxShadow: flowState.isFlowActive && !isCalmAuditCooldown ? '0 10px 26px rgba(124, 58, 237, 0.16)' : '0 4px 14px rgba(15, 23, 42, 0.06)', padding: '15px 17px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', cursor: 'pointer', zIndex: 13 }}>
+        <div data-testid="d2-causes-compact" onMouseDown={(e) => e.stopPropagation()} onClick={onToggleCauses} style={{ position: 'absolute', left: `${RC_X}px`, top: `${RC_COMPACT_Y}px`, width: `${RC_W}px`, height: `${RC_COMPACT_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${flowState.isFlowActive && !isCalmAuditCooldown ? (flowState.activeCauseObj?.color || '#7C3AED') : '#CBD5E1'}`, boxShadow: flowState.isFlowActive && !isCalmAuditCooldown ? '0 10px 26px rgba(124, 58, 237, 0.16)' : '0 4px 14px rgba(15, 23, 42, 0.06)', padding: '15px 17px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', cursor: 'pointer', zIndex: 13 }}>
           <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isCalmAuditCooldown ? '#94A3B8' : (flowState.activeCauseObj?.color || '#7C3AED'), border: '2px solid #FFFFFF' }} />
           <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isCalmAuditCooldown ? '#94A3B8' : (flowState.activeCauseObj?.color || '#7C3AED'), border: '2px solid #FFFFFF' }} />
           <div>
@@ -2072,7 +2070,7 @@ export const BranchedPipelineSection = ({
           );
         })
       ) : (
-        <div data-testid="d2-actions-compact" onMouseDown={(e) => e.stopPropagation()} onClick={onToggleActions} style={{ position: 'absolute', left: `${AC_X}px`, top: `${AC_COMPACT_Y}px`, width: `${AC_W}px`, height: `${AC_COMPACT_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${flowState.isFlowActive && !isCalmAuditCooldown ? (isUnrecoveredLoop ? '#EA580C' : flowState.effectiveDisplayActionObj?.color || '#0F766E') : '#CBD5E1'}`, borderTop: `4px solid ${isCalmAuditCooldown ? '#94A3B8' : isUnrecoveredLoop ? '#EA580C' : flowState.effectiveDisplayActionObj?.color || '#0F766E'}`, boxShadow: flowState.isFlowActive && !isCalmAuditCooldown ? '0 10px 26px rgba(15, 118, 110, 0.16)' : '0 4px 14px rgba(15, 23, 42, 0.06)', padding: '15px 17px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', cursor: 'pointer', zIndex: 13 }}>
+        <div data-testid="d2-actions-compact" onMouseDown={(e) => e.stopPropagation()} onClick={onToggleActions} style={{ position: 'absolute', left: `${AC_X}px`, top: `${AC_COMPACT_Y}px`, width: `${AC_W}px`, height: `${AC_COMPACT_H}px`, backgroundColor: '#FFFFFF', borderRadius: '14px', border: `1.5px solid ${flowState.isFlowActive && !isCalmAuditCooldown ? (isUnrecoveredLoop ? '#EA580C' : flowState.effectiveDisplayActionObj?.color || '#0F766E') : '#CBD5E1'}`, boxShadow: flowState.isFlowActive && !isCalmAuditCooldown ? '0 10px 26px rgba(15, 118, 110, 0.16)' : '0 4px 14px rgba(15, 23, 42, 0.06)', padding: '15px 17px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', cursor: 'pointer', zIndex: 13 }}>
           <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isCalmAuditCooldown ? '#94A3B8' : (flowState.effectiveDisplayActionObj?.color || '#0F766E'), border: '2px solid #FFFFFF' }} />
           <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isCalmAuditCooldown ? '#94A3B8' : (flowState.effectiveDisplayActionObj?.color || '#0F766E'), border: '2px solid #FFFFFF' }} />
           <div>

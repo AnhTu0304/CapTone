@@ -98,6 +98,32 @@ def extract_service_id(pod_name: str, labels: Optional[dict[str, str]] = None) -
     return pod_name
 
 
+def _extract_probe_dict(probe_obj: Any) -> Optional[dict[str, Any]]:
+    """Extract real integer/string K8s liveness or readiness probe spec fields."""
+    if probe_obj is None:
+        return None
+    spec: dict[str, Any] = {}
+    for field_name in (
+        "timeout_seconds",
+        "period_seconds",
+        "initial_delay_seconds",
+        "failure_threshold",
+        "success_threshold",
+    ):
+        raw_val = getattr(probe_obj, field_name, None)
+        if isinstance(raw_val, int) and not isinstance(raw_val, bool):
+            spec[field_name] = raw_val
+    http_get = getattr(probe_obj, "http_get", None)
+    if http_get is not None:
+        path = _opt_str(getattr(http_get, "path", None))
+        if path:
+            spec["path"] = path
+        port = _opt_int(getattr(http_get, "port", None))
+        if port:
+            spec["port"] = port
+    return spec or None
+
+
 class ContainerStatusInfo:
     """Detailed status of a single container or init container inside a Pod."""
 
@@ -118,6 +144,7 @@ class ContainerStatusInfo:
         last_terminated_reason: Optional[str] = None,
         last_exit_code: Optional[int] = None,
         last_finished_at: Optional[str] = None,
+        probe_config: Optional[dict[str, Any]] = None,
     ) -> None:
         self.name = name
         self.ready = ready
@@ -134,9 +161,10 @@ class ContainerStatusInfo:
         self.last_terminated_reason = last_terminated_reason
         self.last_exit_code = last_exit_code
         self.last_finished_at = last_finished_at
+        self.probe_config = probe_config
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "name": self.name,
             "image": self.image,
             "is_init": self.is_init,
@@ -153,6 +181,9 @@ class ContainerStatusInfo:
             "last_exit_code": self.last_exit_code,
             "last_finished_at": self.last_finished_at,
         }
+        if self.probe_config:
+            payload["probe_config"] = self.probe_config
+        return payload
 
 
 class PodSummary:
@@ -416,6 +447,8 @@ class PodsCollector:
         health_scheme = "http"
 
         spec_containers = getattr(spec, "containers", None) if spec else None
+        probe_configs_by_container: dict[str, dict[str, Any]] = {}
+        first_probe_config: Optional[dict[str, Any]] = None
         if spec_containers:
             for idx, c in enumerate(spec_containers):
                 if idx == 0:
@@ -433,6 +466,19 @@ class PodsCollector:
                         port = cp
                     if cp_name == "https" or port in (443, 8443, 10250):
                         health_scheme = "https"
+
+                c_probe_cfg: dict[str, Any] = {}
+                for probe_key, probe_attr in (("liveness", "liveness_probe"), ("readiness", "readiness_probe")):
+                    probe_dict = _extract_probe_dict(getattr(c, probe_attr, None))
+                    if probe_dict:
+                        c_probe_cfg[probe_key] = probe_dict
+                if c_probe_cfg:
+                    c_spec_name = _opt_str(getattr(c, "name", None))
+                    if c_spec_name:
+                        probe_configs_by_container[c_spec_name] = c_probe_cfg
+                    if first_probe_config is None:
+                        first_probe_config = c_probe_cfg
+
                 for probe_attr in ("liveness_probe", "readiness_probe"):
                     probe = getattr(c, probe_attr, None)
                     http_get = getattr(probe, "http_get", None) if probe else None
@@ -468,6 +514,10 @@ class PodsCollector:
             raw_init_cs = getattr(status_obj, "init_container_statuses", None) or []
 
         containers = [self._parse_container_status(cs, is_init=False) for cs in raw_cs]
+        for c_info in containers:
+            cfg = probe_configs_by_container.get(c_info.name) or first_probe_config
+            if cfg:
+                c_info.probe_config = cfg
         init_containers = [self._parse_container_status(cs, is_init=True) for cs in raw_init_cs]
         restarts = sum(c.restart_count for c in containers) + sum(c.restart_count for c in init_containers)
 

@@ -22,6 +22,17 @@ import { buildAiInternalAuthHeaders } from '../utils/internalAuth';
 import { isDatabaseCacheWorkload } from '../utils/systemServiceFilter';
 import { RecoveryVerificationService } from './recoveryVerification.service';
 
+export function normalizeCanonicalActionCode(rawCode?: string | null): string {
+  const normalized = String(rawCode || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+  if (normalized === 'CLEANUP_TEMP_FILES' || normalized === 'CLEANUP_TEMPORARY_FILES') {
+    return 'CLEANUP_STORAGE';
+  }
+  if (normalized === 'BLOCK_IP_TEMP' || normalized === 'BLOCK_IP' || normalized === 'IP_BLOCK') {
+    return 'TEMPORARY_IP_BLOCK';
+  }
+  return normalized;
+}
+
 export interface AiBackendHealth {
   status: string;
   model_loaded: boolean;
@@ -189,6 +200,9 @@ const CAUSE_TO_INCIDENT_TYPE: Record<string, string> = {
   'Service performance degradation': 'HIGH_LATENCY',
   'Insufficient available replicas': 'INSUFFICIENT_REPLICAS',
   'Kubernetes scheduling failure': 'SCHEDULING_FAILURE',
+  'Probe configuration error': 'PROBE_CONFIGURATION_ERROR',
+  'Network degradation': 'NETWORK_DEGRADATION',
+  'Database cache allocation (WiredTiger/Buffer Pool)': 'DATABASE_CACHE_UTILIZATION',
   'Workload underutilized (scale down opportunity)': 'SCALE_DOWN_CANDIDATE',
 };
 
@@ -257,6 +271,27 @@ function buildSpecificIncidentTitle(
       return `Pod khởi động lại liên tục (${restarts} lần) on ${serviceId}`;
     }
     return `Pod ứng dụng bất ổn định on ${serviceId}`;
+  }
+  if (normType === 'INSUFFICIENT_REPLICAS' || cause === 'Insufficient available replicas') {
+    return `Thiếu số lượng Pod bản sao (Insufficient Replicas) on ${serviceId}`;
+  }
+  if (normType === 'PROBE_CONFIGURATION_ERROR' || cause === 'Probe configuration error') {
+    return `Lỗi cấu hình Liveness/Readiness Probe on ${serviceId}`;
+  }
+  if (normType === 'NETWORK_DEGRADATION' || cause === 'Network degradation') {
+    return `Suy giảm kết nối mạng cụm (Network Degradation) on ${serviceId}`;
+  }
+  if (normType === 'SCHEDULING_FAILURE' || cause === 'Kubernetes scheduling failure') {
+    return `Lỗi lập lịch điều phối Pod (FailedScheduling) on ${serviceId}`;
+  }
+  if (normType === 'DEPENDENCY_FAILURE' || cause === 'Upstream dependency failure') {
+    return `Lỗi dịch vụ phụ thuộc thượng nguồn on ${serviceId}`;
+  }
+  if (
+    normType === 'SCALE_DOWN_CANDIDATE' ||
+    cause === 'Workload underutilized (scale down opportunity)'
+  ) {
+    return `Tài nguyên làm việc dư thừa - Có thể thu hẹp on ${serviceId}`;
   }
 
   return `${cause} on ${serviceId}`;
@@ -836,9 +871,7 @@ export class AiService {
 
         if (historyRes.rows.length > 0) {
           const row = historyRes.rows[0];
-          let mappedCode = row.action_code;
-          if (mappedCode === 'CLEANUP_TEMP_FILES') mappedCode = 'CLEANUP_STORAGE';
-          if (mappedCode === 'BLOCK_IP_TEMP') mappedCode = 'TEMPORARY_IP_BLOCK';
+          const mappedCode = normalizeCanonicalActionCode(row.action_code);
 
           let mappedStatus: 'SUCCESS' | 'FAILED' | 'PARTIAL' | 'UNKNOWN' | null = null;
           if (row.execution_status === 'FAILED' || row.verification_result === false) mappedStatus = 'FAILED';
@@ -964,18 +997,19 @@ export class AiService {
 
           for (const r of [...actRes.rows].reverse()) {
             const isFailed = r.execution_status === 'FAILED' || r.verification_result === false;
-            if (isFailed && r.action_code) {
+            const canonicalCode = normalizeCanonicalActionCode(r.action_code);
+            if (isFailed && canonicalCode) {
               const failedExecutionDirectly = r.execution_status === 'FAILED' && r.verification_result !== false;
               // Unblock SCALE_REPLICAS only for healthy scale-down OR genuine multi-step staircase load scale-out (< 2 scale failures, no K8s/5xx/restart error)
               if (
-                r.action_code === 'SCALE_REPLICAS' &&
+                canonicalCode === 'SCALE_REPLICAS' &&
                 !failedExecutionDirectly &&
                 (isCurrentlyHealthy || canContinueStaircaseScaleOut)
               ) {
                 continue;
               }
-              if (!blockedActions.includes(r.action_code)) {
-                blockedActions.push(r.action_code);
+              if (!blockedActions.includes(canonicalCode)) {
+                blockedActions.push(canonicalCode);
               }
             }
           }
@@ -986,7 +1020,7 @@ export class AiService {
             blocked_actions: blockedActions,
             history: actRes.rows.map((r: any) => ({
               action_id: r.action_id,
-              action: r.action_code || 'UNKNOWN',
+              action: normalizeCanonicalActionCode(r.action_code) || 'UNKNOWN',
               target_type: r.target_type,
               target_name: r.target_name,
               target_id: r.target_id,
@@ -1262,13 +1296,23 @@ export class AiService {
         const isScaleDownOpt =
           incidentType === 'SCALE_DOWN_CANDIDATE' ||
           String(aiResponse.root_cause?.cause || '').toLowerCase().includes('underutilized');
-        const nextSeverity = isScaleDownOpt
-          ? 'LOW'
-          : (sevRank[newSevUpper] || 0) >= (sevRank[curSevUpper] || 0)
-            ? newSevUpper
-            : curSevUpper;
+        const existingTypeUpper = String(existingIncident.incident_type || '').toUpperCase();
+        const isScaleDownOverFailure = Boolean(
+          isScaleDownOpt &&
+          existingTypeUpper &&
+          existingTypeUpper !== 'SCALE_DOWN_CANDIDATE' &&
+          !['UNKNOWN', 'NORMAL', 'NONE'].includes(existingTypeUpper)
+        );
+        const nextSeverity = isScaleDownOverFailure
+          ? curSevUpper
+          : isScaleDownOpt
+            ? 'LOW'
+            : (sevRank[newSevUpper] || 0) >= (sevRank[curSevUpper] || 0)
+              ? newSevUpper
+              : curSevUpper;
 
         const isUnknownReRca = String(aiResponse.root_cause?.cause || '').toUpperCase() === 'UNKNOWN';
+        const preserveExistingTitleDesc = isUnknownReRca || isScaleDownOverFailure;
         await client.query(
           `UPDATE incidents
            SET occurrence_count = COALESCE(occurrence_count, 1) + 1,
@@ -1280,7 +1324,7 @@ export class AiService {
                description = CASE WHEN $6::boolean AND COALESCE(description, '') <> '' THEN description ELSE $5 END,
                updated_at = NOW()
            WHERE id = $1;`,
-          [incidentId, input.service_id, nextSeverity, incidentTitle, aiResponse.explanation, isUnknownReRca]
+          [incidentId, input.service_id, nextSeverity, incidentTitle, aiResponse.explanation, preserveExistingTitleDesc]
         );
 
         // Check if identical recommendation is already proposed for this incident

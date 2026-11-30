@@ -4037,8 +4037,6 @@ export const PredictionsPage = () => {
 
                       border: '1px solid #BFDBFE',
 
-                      borderLeft: '4px solid #2563EB',
-
                       borderRadius: '8px',
 
                       boxShadow: '0 12px 28px -4px rgba(0, 0, 0, 0.18), 0 8px 10px -6px rgba(0, 0, 0, 0.1)',
@@ -4956,8 +4954,6 @@ export const PredictionsPage = () => {
                   borderRadius: '4px',
 
                   border: '1px solid #E2E8F0',
-
-                  borderLeft: `3px solid ${s.color}`,
 
                 }}
 

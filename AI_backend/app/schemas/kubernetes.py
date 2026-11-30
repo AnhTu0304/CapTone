@@ -65,6 +65,25 @@ class DeepPodMetrics(BaseModel):
     oom_kills: int | None = None
 
 
+class ProbeSpecInfo(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    timeout_seconds: int | None = None
+    period_seconds: int | None = None
+    initial_delay_seconds: int | None = None
+    failure_threshold: int | None = None
+    success_threshold: int | None = None
+    path: str | None = None
+    port: int | None = None
+
+
+class ProbeConfigInfo(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    liveness: ProbeSpecInfo | None = None
+    readiness: ProbeSpecInfo | None = None
+
+
 class PodInfo(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -81,6 +100,7 @@ class PodInfo(BaseModel):
     storage_pvc: StoragePVCInfo | None = None
     memory_config: MemoryConfigInfo | None = None
     deep_metrics: DeepPodMetrics | None = None
+    probe_config: ProbeConfigInfo | dict[str, Any] | None = None
 
     # Two-Tier Capacity Awareness extensions
     cpu_usage_pct: float | None = None
@@ -146,6 +166,7 @@ class KubernetesData(BaseModel):
     available_replicas: int | None = Field(default=None, ge=0)
     readiness_probe: str | bool | None = None
     liveness_probe: str | bool | None = None
+    probe_config: ProbeConfigInfo | dict[str, Any] | None = None
     deployment: DeploymentInfo | None = None
 
     # Enterprise Multi-Pod and Multi-Node extensions

@@ -55,9 +55,10 @@ logger = logging.getLogger("selfheal_agent.main")
 ALLOWED_HEALING_ACTIONS = {
     "RESTART_POD", "ROLLOUT_RESTART", "RESTART_DEPLOYMENT", "RESTART POD", "RESTART DEPLOYMENT",
     "REPLACE_POD", "REPLACE POD",
-    "SCALE_REPLICAS", "SCALE_DEPLOYMENT", "SCALE REPLICAS",
+    "SCALE_REPLICAS", "SCALE_DEPLOYMENT", "SCALE REPLICAS", "SCALE_UP", "SCALE_DOWN", "SCALE_IN", "SCALE UP", "SCALE DOWN",
     "ROLLBACK_DEPLOYMENT", "ROLLBACK", "ROLLBACK DEPLOYMENT",
-    "CLEANUP_STORAGE", "CLEANUP_DISK", "CLEANUP STORAGE",
+    "CLEANUP_STORAGE", "CLEANUP_DISK", "CLEANUP STORAGE", "CLEANUP_TEMP_FILES", "CLEANUP_TEMPORARY_FILES", "CLEANUP TEMP FILES",
+    "ADJUST_RESOURCE_LIMITS", "ADJUST RESOURCE LIMITS",
     "DRAIN_NODE", "CORDON_AND_DRAIN", "DRAIN NODE",
     "TEMPORARY_IP_BLOCK", "BLOCK_IP_TEMP", "BLOCK_IP", "IP_BLOCK", "BLOCK_SUSPICIOUS_IP", "TEMPORARY IP BLOCK",
     "UNBLOCK_IP", "REMOVE_IP_BLOCK", "DELETE_IP_BLOCK",
@@ -158,6 +159,27 @@ class AgentService:
         self._is_running = False
         self._action_replay_lock = threading.Lock()
         self._seen_action_ids: dict[str, float] = {}
+        self._event_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._inventory_sync_event: Optional[asyncio.Event] = None
+        self._last_inventory_sync_mono: float = 0.0
+
+    def _trigger_inventory_sync(self) -> None:
+        """Wake _inventory_loop immediately after K8s state transitions or healing actions."""
+        ev = self._inventory_sync_event
+        loop = self._event_loop
+        if ev is None or loop is None or loop.is_closed():
+            return
+        try:
+            running_loop = asyncio.get_running_loop()
+            if running_loop is loop:
+                ev.set()
+                return
+        except RuntimeError:
+            pass
+        try:
+            loop.call_soon_threadsafe(ev.set)
+        except Exception:
+            pass
 
     def _init_k8s(self) -> None:
         """Initialize Kubernetes API client wrapper."""
@@ -210,6 +232,8 @@ class AgentService:
     async def start(self) -> None:
         """Start all services and background loops."""
         self._is_running = True
+        self._event_loop = asyncio.get_running_loop()
+        self._inventory_sync_event = asyncio.Event()
         record_agent_up(self.config.AGENT_UID, 1)
 
         # Start health probe server
@@ -862,6 +886,8 @@ class AgentService:
                     is_scale_down = ("DOWN" in action_type or "IN" in action_type)
                     explicit_rep = (cmd.params or {}).get("target_replicas") or (cmd.params or {}).get("replicas")
                     cur_rep = None
+                    cur_ready_rep = None
+                    cur_avail_rep = None
                     if self.apps_v1 and not is_daemonset and not is_bare_pod:
                         try:
                             if is_statefulset:
@@ -869,6 +895,11 @@ class AgentService:
                             else:
                                 cur_obj = self.apps_v1.read_namespaced_deployment(name=target_name, namespace=namespace)
                             cur_rep = int(getattr(getattr(cur_obj, "spec", None), "replicas", None) or 1)
+                            cur_status = getattr(cur_obj, "status", None)
+                            raw_ready = getattr(cur_status, "ready_replicas", None)
+                            raw_avail = getattr(cur_status, "available_replicas", None)
+                            cur_ready_rep = int(raw_ready) if isinstance(raw_ready, int) and not isinstance(raw_ready, bool) else None
+                            cur_avail_rep = int(raw_avail) if isinstance(raw_avail, int) and not isinstance(raw_avail, bool) else None
                         except Exception:
                             pass
 
@@ -880,13 +911,30 @@ class AgentService:
                         new_replicas = 1 if is_scale_down else 2
 
                     if self.apps_v1:
-                        _scale_workload(new_replicas)
+                        already_healthy_at_target = (
+                            cur_rep is not None
+                            and new_replicas == cur_rep
+                            and cur_ready_rep is not None
+                            and cur_ready_rep >= new_replicas
+                            and (is_statefulset or (cur_avail_rep is not None and cur_avail_rep >= new_replicas))
+                        )
                         details["strategy"] = "horizontal_scaling"
                         details["replicas"] = new_replicas
                         if cur_rep is not None:
                             details["current_replicas"] = cur_rep
-                        msg_str = f"{workload_kind_label}/{target_name} scaled successfully to {new_replicas} replicas in '{namespace}'"
-                        logger.info("✅ %s", msg_str)
+                            details["previous_replicas"] = cur_rep
+                            details["scale_direction"] = (
+                                "down" if new_replicas < cur_rep else ("up" if new_replicas > cur_rep else "unchanged")
+                            )
+                        if already_healthy_at_target:
+                            details["already_at_target"] = True
+                            msg_str = f"Workload {workload_kind_label}/{target_name} already has {new_replicas} ready replicas in '{namespace}' (no scaling change needed)"
+                            logger.info("ℹ️ %s", msg_str)
+                        else:
+                            _scale_workload(new_replicas)
+                            msg_str = f"{workload_kind_label}/{target_name} scaled successfully to {new_replicas} replicas in '{namespace}'"
+                            logger.info("✅ %s", msg_str)
+                        self._trigger_inventory_sync()
                     else:
                         msg_str = f"Offline/Dev mode: Scaled {target_name} to {new_replicas} replicas"
                         logger.info("ℹ️ %s", msg_str)
@@ -1491,8 +1539,22 @@ class AgentService:
                     self.config.MONITOR_ALL_NAMESPACES,
                 )
                 node_anomalies = await asyncio.to_thread(self.nodes_collector.detect_node_anomalies)
+                should_sync_inventory = bool(pod_anomalies or dep_anomalies or node_anomalies)
                 for ev in (*events, *pod_anomalies, *dep_anomalies, *node_anomalies):
+                    ev_reason = getattr(getattr(ev, "event", None), "reason", None)
+                    if ev_reason in {
+                        "DeploymentRecovered",
+                        "DeploymentRollout",
+                        "ScalingReplicaSet",
+                        "MinimumReplicasUnavailable",
+                        "Started",
+                        "Killing",
+                        "Evicted",
+                    }:
+                        should_sync_inventory = True
                     await self.ws_client.send(K8sEventMessage(data=ev))
+                if should_sync_inventory:
+                    self._trigger_inventory_sync()
                 record_monitoring_operation("events", "success")
             except asyncio.CancelledError:
                 break
@@ -1507,7 +1569,7 @@ class AgentService:
                 break
 
     async def _inventory_loop(self) -> None:
-        logger.info("Cluster inventory sync loop active (interval: 30.0s)")
+        logger.info("Cluster inventory sync loop active (interval: 30.0s, event-triggered wake enabled)")
 
         while self._is_running:
             try:
@@ -1532,6 +1594,7 @@ class AgentService:
                         "services": services,
                         "deployments": deployments,
                     }))
+                self._last_inventory_sync_mono = time.monotonic()
                 record_monitoring_operation("inventory", "success")
             except asyncio.CancelledError:
                 break
@@ -1541,7 +1604,17 @@ class AgentService:
                 logger.error("Error in inventory loop: %s", err)
 
             try:
-                await asyncio.sleep(30.0)
+                if self._inventory_sync_event is None:
+                    await asyncio.sleep(30.0)
+                else:
+                    self._inventory_sync_event.clear()
+                    try:
+                        await asyncio.wait_for(self._inventory_sync_event.wait(), timeout=30.0)
+                        elapsed = time.monotonic() - self._last_inventory_sync_mono
+                        if elapsed < 1.5:
+                            await asyncio.sleep(1.5 - elapsed)
+                    except asyncio.TimeoutError:
+                        pass
             except asyncio.CancelledError:
                 break
 
