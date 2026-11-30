@@ -32,3 +32,10 @@ backups/
 sangfram*
 id_*
 k8s/secrets.local.yaml
+
+# Hide internal docs from GitHub (keep READMEs)
+*.md
+!README.md
+*.csv
+!AI_backend/app/data/test.csv
+docs/
