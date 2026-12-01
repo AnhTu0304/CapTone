@@ -615,7 +615,7 @@ export const ClusterDetailPage = ({ clusterId, onNavigate, onBack }) => {
 
         {/* 5 Quick KPI Summary Cards */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))', gap: '10px', paddingTop: '12px', borderTop: '1px solid #F1F5F9' }}>
-          <div style={{ padding: '11px 14px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderTop: `2.5px solid ${controlPlaneColor}`, borderRadius: '11px' }}>
+          <div style={{ padding: '11px 14px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: '11px' }}>
             <span style={{ fontSize: '0.68rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em', textTransform: 'uppercase', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <span>Control Plane</span>
               <Activity size={13} color={controlPlaneColor} />
@@ -626,7 +626,7 @@ export const ClusterDetailPage = ({ clusterId, onNavigate, onBack }) => {
             </div>
           </div>
 
-          <div style={{ padding: '11px 14px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderTop: `2.5px solid ${statusDot}`, borderRadius: '11px' }}>
+          <div style={{ padding: '11px 14px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: '11px' }}>
             <span style={{ fontSize: '0.68rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em', textTransform: 'uppercase', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <span>{t('clusters.card.agentLabel').replace(':', '')}</span>
               <Radio size={13} color="#059669" />
@@ -639,7 +639,7 @@ export const ClusterDetailPage = ({ clusterId, onNavigate, onBack }) => {
             </div>
           </div>
 
-          <div style={{ padding: '11px 14px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderTop: '2.5px solid #3B82F6', borderRadius: '11px' }}>
+          <div style={{ padding: '11px 14px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: '11px' }}>
             <span style={{ fontSize: '0.68rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em', textTransform: 'uppercase', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <span>{t('clusters.detail.kpi.nodesTitle')}</span>
               <Cpu size={13} color="#3B82F6" />
@@ -658,7 +658,7 @@ export const ClusterDetailPage = ({ clusterId, onNavigate, onBack }) => {
             </div>
           </div>
 
-          <div style={{ padding: '11px 14px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderTop: '2.5px solid #8B5CF6', borderRadius: '11px' }}>
+          <div style={{ padding: '11px 14px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: '11px' }}>
             <span style={{ fontSize: '0.68rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em', textTransform: 'uppercase', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <span>{t('clusters.detail.kpi.podsTitle')}</span>
               <Box size={13} color="#8B5CF6" />
@@ -683,7 +683,7 @@ export const ClusterDetailPage = ({ clusterId, onNavigate, onBack }) => {
             </div>
           </div>
 
-          <div style={{ padding: '11px 14px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderTop: '2.5px solid #10B981', borderRadius: '11px' }}>
+          <div style={{ padding: '11px 14px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: '11px' }}>
             <span style={{ fontSize: '0.68rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em', textTransform: 'uppercase', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <span>{t('clusters.detail.kpi.deploymentsTitle')}</span>
               <Layers size={13} color="#10B981" />

@@ -470,6 +470,27 @@ class RecommendationAgent:
             and not has_observed_unhealthy_pod
             and (cause in load_escalation_causes or prev_cause_norm in load_escalation_causes)
         )
+        direct_k8s_error_tokens = ("403", "forbidden", "not found", "timeout", "unsupported")
+        has_direct_scale_err = any(
+            token in f"{getattr(item, 'failure_reason', '') or ''} {getattr(item, 'verification_result', '') or ''}".lower()
+            for item in (action_history.history if action_history else [])
+            if _canonicalize_action_name(getattr(item, "action", None)) == "SCALE_REPLICAS"
+            for token in direct_k8s_error_tokens
+        )
+        # Never blindly restart healthy Pods during pure traffic/CPU overload when scaling reached max_replicas (>= 5) or latency is normal (< 250ms).
+        reached_scale_ceiling = bool(
+            (desired_rep is not None and desired_rep >= 5)
+            or (len(kubernetes.all_pods or []) >= 5)
+            or (metrics is not None and (getattr(metrics, "replica_count", 0) or 0) >= 5)
+        )
+        has_normal_latency = bool(metrics is not None and float(getattr(metrics, "latency", 0.0) or 0.0) < 250.0)
+        healthy_load_only_no_restart = bool(
+            all_pods_verified_healthy
+            and not has_direct_scale_err
+            and cause in {"cpu_saturation", "traffic_overload", "insufficient_replicas"}
+            and (metrics is None or (metrics.http_5xx_rate < 5.0 and metrics.pod_restart_count == 0))
+            and (reached_scale_ceiling or has_normal_latency or metrics is None)
+        )
 
         if (
             not is_untried_rollback
@@ -553,15 +574,23 @@ class RecommendationAgent:
         elif (
             not is_untried_rollback
             and "SCALE_REPLICAS" in blocked_set
-            and "RESTART_POD" not in blocked_set
             and not explicit_cb_early
             and cause != "underutilized"
         ):
-            action = "RESTART_POD"
-            reason = (
-                "Hành động mở rộng bản sao (SCALE_REPLICAS) ở Bậc 1 chưa khắc phục được độ trễ/suy giảm hiệu năng; "
-                "hệ thống phân tích RCA lại và leo thang lên Bậc 2: RESTART_POD để giải phóng tiến trình bị treo."
-            )
+            if healthy_load_only_no_restart or "RESTART_POD" in blocked_set:
+                action = "NO_ACTION"
+                local_cb_tripped = True
+                reason = (
+                    "Đã kiểm tra toàn bộ Pod hiện tại đều Running/Ready (0 restart, HTTP 5xx < 5%) và SCALE_REPLICAS "
+                    "đã chạm trần/không giảm được tải thuần; không phát hiện Pod hư hay treo để khởi động lại (RESTART_POD). "
+                    "Kích hoạt Cầu dao an toàn (Circuit Breaker - NO_ACTION) để bảo vệ kết nối đang phục vụ."
+                )
+            else:
+                action = "RESTART_POD"
+                reason = (
+                    "Hành động mở rộng bản sao (SCALE_REPLICAS) ở Bậc 1 chưa khắc phục được độ trễ/suy giảm hiệu năng; "
+                    "hệ thống phân tích RCA lại và leo thang lên Bậc 2: RESTART_POD để giải phóng tiến trình bị treo."
+                )
 
         # Reassess an unsuccessful or partially successful non-escalated action (e.g., SCALE_REPLICAS).
         elif not is_untried_rollback and previous_action_result in {"FAILED", "PARTIAL"} and action == prev_act_norm:
@@ -579,13 +608,6 @@ class RecommendationAgent:
                     break
                 if item_act == "SCALE_REPLICAS" and item_res == "FAILED":
                     scale_fail_count += 1
-            direct_k8s_error_tokens = ("403", "forbidden", "not found", "timeout", "unsupported")
-            has_direct_scale_err = any(
-                token in f"{getattr(item, 'failure_reason', '') or ''} {getattr(item, 'verification_result', '') or ''}".lower()
-                for item in (action_history.history if action_history else [])
-                if str(getattr(item, "action", "") or "").upper() == "SCALE_REPLICAS"
-                for token in direct_k8s_error_tokens
-            )
             effective_current_rep = (
                 desired_rep
                 if (desired_rep is not None and desired_rep >= 1)
@@ -616,7 +638,11 @@ class RecommendationAgent:
                     f"không phát hiện lỗi Pod hay HTTP 5xx nên tiếp tục mở rộng bậc thang lên {target_replicas} replicas."
                 )
             elif action == "SCALE_REPLICAS" and has_staircase_history:
-                if "RESTART_POD" not in blocked_set and not explicit_cb_early:
+                if (
+                    "RESTART_POD" not in blocked_set
+                    and not explicit_cb_early
+                    and not healthy_load_only_no_restart
+                ):
                     action = "RESTART_POD"
                     reason = (
                         "Mở rộng bản sao (SCALE_REPLICAS) trước đó chưa khắc phục được sự cố (đã chạm giới hạn thử scale, gặp lỗi K8s hoặc không thuộc kịch bản tải tăng thuần); "
@@ -624,9 +650,10 @@ class RecommendationAgent:
                     )
                 else:
                     action = "NO_ACTION"
+                    local_cb_tripped = True
                     reason = (
-                        "Không thể tiếp tục mở rộng bản sao (SCALE_REPLICAS) và hành động thay thế đã bị chặn; "
-                        "kích hoạt rào chắn Circuit Breaker (NO_ACTION)."
+                        "Đã kiểm tra toàn bộ Pod hiện tại đều Running/Ready (0 restart, HTTP 5xx < 5%) hoặc hành động thay thế đã bị chặn; "
+                        "không khởi động lại nhầm Pod khỏe — kích hoạt rào chắn Circuit Breaker (NO_ACTION)."
                     )
             else:
                 successful_retry = any(
@@ -645,7 +672,13 @@ class RecommendationAgent:
                     conf_score >= 0.75 and len(current_evidence) >= 2
                 )
                 if not successful_retry and not strong_new_evidence:
-                    if action == "SCALE_REPLICAS" and has_staircase_history and "RESTART_POD" not in blocked_set and not explicit_cb_early:
+                    if (
+                        action == "SCALE_REPLICAS"
+                        and has_staircase_history
+                        and "RESTART_POD" not in blocked_set
+                        and not explicit_cb_early
+                        and not healthy_load_only_no_restart
+                    ):
                         action = "RESTART_POD"
                         reason = (
                             "Mở rộng bản sao (SCALE_REPLICAS) trước đó chưa khắc phục được sự cố và không thuộc kịch bản tải tăng thuần; "
@@ -653,9 +686,16 @@ class RecommendationAgent:
                         )
                     else:
                         action = "NO_ACTION"
+                        if healthy_load_only_no_restart:
+                            local_cb_tripped = True
                         reason = (
-                            f"Hành động {previous_action} trước đó có kết quả là {previous_action_result}; "
-                            "không ưu tiên lặp lại vì bằng chứng hiện tại chưa đủ mạnh để đảm bảo an toàn"
+                            "Đã kiểm tra toàn bộ Pod đều Running/Ready (0 restart, HTTP 5xx < 5%), không có Pod hư cần RESTART_POD; "
+                            "kích hoạt NO_ACTION an toàn."
+                            if healthy_load_only_no_restart
+                            else (
+                                f"Hành động {previous_action} trước đó có kết quả là {previous_action_result}; "
+                                "không ưu tiên lặp lại vì bằng chứng hiện tại chưa đủ mạnh để đảm bảo an toàn"
+                            )
                         )
                 elif strong_new_evidence:
                     reason = (

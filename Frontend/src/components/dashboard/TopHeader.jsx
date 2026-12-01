@@ -1134,7 +1134,6 @@ export const TopHeader = ({ isFloatingCanvas = false, currentPath = '/dashboard'
                               ? '#FFF1F2'
                               : 'var(--dash-mint-50)'
                             : 'transparent',
-                          borderLeft: isUnread && n.severity === 'CRITICAL' ? '3px solid #DC2626' : '3px solid transparent',
                           cursor: 'pointer',
                           transition: 'background-color 0.15s ease',
                         }}

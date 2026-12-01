@@ -511,7 +511,7 @@ export const NodeMetricsMobileVerticalFlow = ({
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
             {/* CPU */}
-            <div data-testid="chart-panel-cpu" style={{ backgroundColor: '#FFFFFF', border: '1px solid #CBD5E1', borderTop: '3px solid #059669', borderRadius: '12px', padding: '10px 12px' }}>
+            <div data-testid="chart-panel-cpu" style={{ backgroundColor: '#FFFFFF', border: '1px solid #CBD5E1', borderRadius: '12px', padding: '10px 12px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <Cpu size={14} color="#059669" />
@@ -542,7 +542,7 @@ export const NodeMetricsMobileVerticalFlow = ({
             </div>
 
             {/* RAM */}
-            <div data-testid="chart-panel-ram" style={{ backgroundColor: '#FFFFFF', border: '1px solid #CBD5E1', borderTop: '3px solid #2563EB', borderRadius: '12px', padding: '10px 12px' }}>
+            <div data-testid="chart-panel-ram" style={{ backgroundColor: '#FFFFFF', border: '1px solid #CBD5E1', borderRadius: '12px', padding: '10px 12px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <Database size={14} color="#2563EB" />
@@ -573,7 +573,7 @@ export const NodeMetricsMobileVerticalFlow = ({
             </div>
 
             {/* Disk */}
-            <div data-testid="chart-panel-disk" style={{ backgroundColor: '#FFFFFF', border: '1px solid #CBD5E1', borderTop: '3px solid #7C3AED', borderRadius: '12px', padding: '10px 12px' }}>
+            <div data-testid="chart-panel-disk" style={{ backgroundColor: '#FFFFFF', border: '1px solid #CBD5E1', borderRadius: '12px', padding: '10px 12px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <HardDrive size={14} color="#7C3AED" />
@@ -606,7 +606,7 @@ export const NodeMetricsMobileVerticalFlow = ({
             </div>
 
             {/* Network */}
-            <div data-testid="chart-panel-network" style={{ backgroundColor: '#FFFFFF', border: '1px solid #CBD5E1', borderTop: '3px solid #0891B2', borderRadius: '12px', padding: '10px 12px' }}>
+            <div data-testid="chart-panel-network" style={{ backgroundColor: '#FFFFFF', border: '1px solid #CBD5E1', borderRadius: '12px', padding: '10px 12px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', gap: '6px', flexWrap: 'wrap' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <Wifi size={14} color="#0891B2" />

@@ -257,3 +257,74 @@ def test_scale_replicas_respects_blocked_actions_and_circuit_breaker_when_not_un
     )
     assert rec_cb.action == "NO_ACTION"
     assert rec_cb.action_parameters.circuit_breaker_tripped is True
+
+
+def test_scale_replicas_ceiling_does_not_restart_healthy_deployment_pods():
+    from app.schemas.kubernetes import NodeConditions, NodeInfo, PodInfo
+    from app.schemas.metrics import MetricPoint
+
+    agent = RecommendationAgent()
+    conclusion = RCAConclusion(
+        cause_code="cpu_saturation",
+        result=RootCauseResult(
+            cause="CPU saturation",
+            confidence=0.85,
+            severity="MEDIUM",
+        ),
+        evidence=["CPU saturated at 70% from legitimate HTTP traffic"],
+        explanation="Pods saturated at max_replicas",
+    )
+    healthy_pods = [
+        PodInfo(pod_name=f"ecommerce-store-app-{i}", status="Running", ready=True, restart_count=0, cpu_usage_pct=70.0)
+        for i in range(5)
+    ]
+    k8s_healthy = KubernetesData(
+        namespace="test-lab",
+        workload_name="ecommerce-store-app",
+        workload_type="Deployment",
+        desired_replicas=5,
+        available_replicas=5,
+        all_pods=healthy_pods,
+        nodes=[
+            NodeInfo(
+                node_name="minikube-m02",
+                status="Ready",
+                conditions=NodeConditions(Ready=True),
+                free_memory_bytes=6 * 1024 * 1024 * 1024,
+            )
+        ],
+    )
+    hist_ceiling = ActionHistoryContext(
+        consecutive_failures=1,
+        circuit_breaker_tripped=False,
+        blocked_actions=["SCALE_REPLICAS"],
+        history=[ActionHistoryItem(action="SCALE_REPLICAS", result="FAILED", verification_result="Load still high after 60s")],
+    )
+    metrics_clean = MetricPoint(cpu=70.0, ram=48.0, disk=12.0, latency=45.0, request_rate=95.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=5)
+
+    rec_healthy = agent.recommend(
+        conclusion=conclusion,
+        kubernetes=k8s_healthy,
+        metrics=metrics_clean,
+        historical=HistoricalContext(),
+        previous_action="SCALE_REPLICAS",
+        previous_action_result="FAILED",
+        action_history=hist_ceiling,
+    )
+    assert rec_healthy.action == "NO_ACTION"
+    assert rec_healthy.action_parameters.circuit_breaker_tripped is True
+
+    # If a Pod actually shows faults (5xx spike / NotReady), RESTART_POD remains allowed
+    unhealthy_pods = list(healthy_pods)
+    unhealthy_pods[0] = PodInfo(pod_name="ecommerce-store-app-0", status="Running", ready=False, restart_count=1, cpu_usage_pct=90.0)
+    k8s_unhealthy = k8s_healthy.model_copy(update={"all_pods": unhealthy_pods, "available_replicas": 4, "restart_count": 1})
+    rec_unhealthy = agent.recommend(
+        conclusion=conclusion,
+        kubernetes=k8s_unhealthy,
+        metrics=metrics_clean,
+        historical=HistoricalContext(),
+        previous_action="SCALE_REPLICAS",
+        previous_action_result="FAILED",
+        action_history=hist_ceiling,
+    )
+    assert rec_unhealthy.action == "RESTART_POD"

@@ -1,7 +1,7 @@
 import React from 'react';
 import { render, screen, waitFor, act } from '@testing-library/react';
 import '@testing-library/jest-dom';
-import { OverviewPage } from './index';
+import { OverviewPage, areEntityListsEquivalent } from './index';
 import { aiService } from '../../../services/aiService';
 import { selfHealingService } from '../../../services/selfHealingService';
 import dashboardStatisticsService from '../../../services/dashboardStatisticsService';
@@ -158,5 +158,36 @@ describe('Overview Cluster KPI Stability Guards', () => {
     // Agent card keeps 0ms instead of jumping to pod latency 4165ms
     expect(screen.queryByText(/4165ms/)).not.toBeInTheDocument();
     expect(screen.getByText(/0ms/)).toBeInTheDocument();
+  });
+
+  it('areEntityListsEquivalent detects healing_action transition from RUNNING to COMPLETED', () => {
+    const running = [
+      {
+        id: 'act-1',
+        execution_status: 'RUNNING',
+        approval_status: 'APPROVED',
+        completed_at: null,
+        result: { agent_status: 'EXECUTING' },
+        verification: null,
+      },
+    ];
+    const completed = [
+      {
+        id: 'act-1',
+        execution_status: 'COMPLETED',
+        approval_status: 'APPROVED',
+        completed_at: '2026-12-01T11:52:41.057Z',
+        result: { agent_status: 'COMPLETED' },
+        verification: { verification_result: true, verified_at: '2026-12-01T11:52:41.057Z' },
+      },
+    ];
+
+    expect(areEntityListsEquivalent(running, [{ ...running[0] }])).toBe(true);
+    expect(areEntityListsEquivalent(running, completed)).toBe(false);
+    expect(
+      areEntityListsEquivalent(completed, [
+        { ...completed[0], verification: { verification_result: false, verified_at: '2026-12-01T11:53:00Z' } },
+      ])
+    ).toBe(false);
   });
 });

@@ -537,7 +537,6 @@ export const MetricsPage = () => {
     backdropFilter: 'blur(14px)',
     WebkitBackdropFilter: 'blur(14px)',
     border: '1px solid rgba(226, 232, 240, 0.95)',
-    borderTop: `2.5px solid ${accent}`,
     borderRadius: '12px',
     padding: '9px 13px',
     boxShadow: '0 6px 20px rgba(15, 23, 42, 0.06)',

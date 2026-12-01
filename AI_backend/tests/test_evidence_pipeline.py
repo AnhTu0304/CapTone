@@ -9,10 +9,12 @@ from app.rca.models import (
     EvidenceType,
     ValidationResult,
 )
+from app.rca.cause_evaluator import CauseEvaluator
 from app.rca.evidence_collector import EvidenceCollector
 from app.rca.evidence_validator import EvidenceValidator
 from app.schemas.kubernetes import KubernetesData, PodInfo, TerminationDetails, NodeInfo, NodeConditions
 from app.schemas.metrics import MetricPoint
+from app.schemas.prediction import GRUMetricPoint, HeadPrediction, PredictionResponse, RiskScore
 from app.schemas.rca import RCARequest
 
 
@@ -347,3 +349,49 @@ def test_12_missing_metrics_or_logs():
     assert "Metrics viễn trắc chưa được cung cấp" in val_res.missing_data
     assert "Nhật ký logs ứng dụng chưa được cung cấp" in val_res.missing_data
     assert "Kubernetes events chưa được cung cấp" not in val_res.missing_data
+
+
+def test_13_sustained_high_ram_plateau_triggers_memory_exhaustion():
+    """13. Dịch vụ thường giữ RAM >= 90% đi ngang liên tục qua nhiều mẫu vẫn kết luận memory_exhaustion (không rớt UNKNOWN)."""
+    collector = EvidenceCollector()
+    validator = EvidenceValidator()
+    evaluator = CauseEvaluator()
+
+    seq = [
+        GRUMetricPoint(cpu=2.0, ram=92.0, disk=12.0, request_rate=0.5, latency=5.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=2)
+        for _ in range(12)
+    ]
+    req = _create_base_request(ram=92.0)
+    req.metric_sequence = seq
+    evidences = collector.collect(req, kubernetes_raw=req.kubernetes)
+    val_res = validator.validate(evidences, {"target_uid": "pod-cur-111", "has_metrics": True, "has_logs": True, "has_events": False})
+
+    pred = PredictionResponse(
+        service_id="ecommerce-store-app",
+        threshold=0.95,
+        thresholds={"OOM": 0.5875},
+        detected_risks=[RiskScore(risk_type="OOM", confidence=0.95)],
+        risk_outputs={"OOM": HeadPrediction(confidence=0.95)},
+    )
+    res = evaluator.evaluate(val_res, prediction=pred, kubernetes_raw=req.kubernetes, payload=req)
+    assert res.cause_code == "memory_exhaustion"
+    assert res.confidence >= 0.75
+    assert len(res.evidence_for) >= 2
+
+
+def test_14_sustained_high_ram_db_stays_cache_utilization():
+    """14. Dịch vụ CSDL (mongodb) giữ RAM >= 90% ổn định vẫn được bảo vệ là database_cache_utilization."""
+    collector = EvidenceCollector()
+    validator = EvidenceValidator()
+    evaluator = CauseEvaluator()
+
+    seq = [
+        GRUMetricPoint(cpu=5.0, ram=95.4, disk=12.0, request_rate=10.0, latency=15.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=2)
+        for _ in range(12)
+    ]
+    req = _create_base_request(service_id="mongodb", pod_name="mongodb-0", ram=95.4)
+    req.metric_sequence = seq
+    evidences = collector.collect(req, kubernetes_raw=req.kubernetes)
+    val_res = validator.validate(evidences, {"target_uid": "pod-cur-111", "has_metrics": True, "has_logs": True, "has_events": False})
+    res = evaluator.evaluate(val_res, kubernetes_raw=req.kubernetes, payload=req)
+    assert res.cause_code == "database_cache_utilization"

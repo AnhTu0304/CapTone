@@ -225,11 +225,33 @@ class CauseEvaluator:
                 explanation=f"Tiến trình cơ sở dữ liệu ({target_service or 'CSDL'}) tự động cấp phát và duy trì vùng đệm {cache_name} theo lưu lượng để tối ưu hóa tốc độ đọc ghi đĩa. Không phát hiện dấu hiệu OOM hay crash.",
             )
 
-        if has_high_ram and (has_ram_trend or has_oom_log or has_node_mem_press):
+        high_ram_seq_count = sum(1 for pt in seq_points if (getattr(pt, "ram", 0) or 0) >= 88.0)
+        has_gru_oom_risk = bool(
+            prediction
+            and any(
+                r.risk_type == "OOM" and r.confidence >= 0.5875
+                for r in (prediction.detected_risks or [])
+            )
+        )
+        has_sustained_high_ram = (not is_database_service) and (
+            high_ram_seq_count >= 3 or (has_gru_oom_risk and len(seq_points) == 0)
+        )
+
+        if has_high_ram and (has_ram_trend or has_oom_log or has_node_mem_press or has_sustained_high_ram):
             for_items = [
                 e.description for e in valid_evs
                 if e.evidence_type in {EvidenceType.HIGH_RAM_USAGE, EvidenceType.RAM_STEEP_INCREASE, EvidenceType.LOG_OOM_PATTERN, EvidenceType.NODE_MEMORY_PRESSURE}
             ]
+            if has_sustained_high_ram and not (has_ram_trend or has_oom_log or has_node_mem_press):
+                cur_ram = payload.metrics.ram if (payload and payload.metrics) else 90.0
+                if seq_points:
+                    for_items.append(
+                        f"RAM duy trì liên tục ở ngưỡng nguy hiểm ({high_ram_seq_count}/{len(seq_points)} mẫu >= 88%, hiện tại {cur_ram:.1f}%)"
+                    )
+                else:
+                    for_items.append(
+                        f"RAM ở ngưỡng nguy hiểm ({cur_ram:.1f}%) trùng khớp cảnh báo AI OOM"
+                    )
             return CauseEvaluationResult(
                 cause_code="memory_exhaustion",
                 cause_label=self.CAUSE_LABELS["memory_exhaustion"],
@@ -241,7 +263,11 @@ class CauseEvaluator:
                 missing_evidence=["Chưa ghi nhận sự kiện OOMKilled trực tiếp từ Kubelet"],
                 related_risks=related_risks,
                 symptoms=symptoms,
-                explanation="Mức sử dụng RAM bão hòa ở ngưỡng nguy hiểm kèm xu hướng tăng dốc hoặc nhật ký cảnh báo bộ nhớ.",
+                explanation=(
+                    "Mức sử dụng RAM duy trì bão hòa liên tục ở ngưỡng nguy hiểm (>= 90%), có nguy cơ cạn kiệt bộ nhớ (OOM)."
+                    if has_sustained_high_ram and not (has_ram_trend or has_oom_log or has_node_mem_press)
+                    else "Mức sử dụng RAM bão hòa ở ngưỡng nguy hiểm kèm xu hướng tăng dốc hoặc nhật ký cảnh báo bộ nhớ."
+                ),
             )
 
         # ----------------------------------------------------

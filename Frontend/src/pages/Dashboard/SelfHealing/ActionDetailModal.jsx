@@ -331,7 +331,6 @@ export const ActionDetailModal = ({ actionId, initialItem, onClose }) => {
                   borderRadius: '10px',
                   backgroundColor: isFailed ? '#FEF2F2' : (isWaitingApproval ? '#FFFBEB' : (isRunning ? '#EFF6FF' : '#F0FDF4')),
                   border: `1px solid ${isFailed ? '#FECACA' : (isWaitingApproval ? '#FDE68A' : (isRunning ? '#BFDBFE' : '#BBF7D0'))}`,
-                  borderLeft: `4px solid ${isFailed ? '#EF4444' : (isWaitingApproval ? '#F59E0B' : (isRunning ? '#3B82F6' : '#10B981'))}`,
                 }}
               >
                 <div

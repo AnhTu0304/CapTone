@@ -506,7 +506,6 @@ export const LogsPage = () => {
   const kpiCardStyle = (accent) => ({
     backgroundColor: '#FFFFFF',
     border: '1px solid rgba(226, 232, 240, 0.95)',
-    borderTop: `2.5px solid ${accent}`,
     borderRadius: '12px',
     padding: '11px 14px',
     boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)',
@@ -1178,11 +1177,6 @@ export const LogsPage = () => {
                     gap: '10px',
                     padding: '5px 8px',
                     borderRadius: '6px',
-                    borderLeft: isErrRow
-                      ? '2.5px solid #EF4444'
-                      : isWarnRow
-                        ? '2.5px solid #F59E0B'
-                        : '2.5px solid transparent',
                     backgroundColor: isErrRow
                       ? 'rgba(239, 68, 68, 0.06)'
                       : isWarnRow

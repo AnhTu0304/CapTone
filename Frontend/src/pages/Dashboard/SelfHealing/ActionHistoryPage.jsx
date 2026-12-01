@@ -704,7 +704,6 @@ export const ActionHistoryPage = ({ onNavigate }) => {
   const kpiCardStyle = (accent, isSelected = false) => ({
     backgroundColor: '#FFFFFF',
     border: isSelected ? `1px solid ${accent}` : '1px solid rgba(226, 232, 240, 0.95)',
-    borderTop: `2.5px solid ${accent}`,
     borderRadius: '12px',
     padding: '11px 14px',
     boxShadow: isSelected ? `0 6px 18px ${accent}22` : '0 4px 16px rgba(15, 23, 42, 0.04)',
@@ -1516,7 +1515,6 @@ export const ActionHistoryPage = ({ onNavigate }) => {
                           fontWeight: 700,
                           color: '#334155',
                           whiteSpace: 'nowrap',
-                          borderLeft: isFailed ? '3px solid #EF4444' : isPending ? '3px solid #F59E0B' : '3px solid transparent',
                         }}
                       >
                         <span

@@ -314,7 +314,7 @@ export const WorkloadsPage = () => {
 
       {/* 2. Top Summary KPI Cards */}
       <div className="dash-grid-4" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '12px' }}>
-        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px', borderTop: '2.5px solid #059669' }}>
+        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>{t('workloads.kpi.totalWorkloads')}</span>
             <Layers size={14} color="#059669" />
@@ -330,7 +330,7 @@ export const WorkloadsPage = () => {
           </div>
         </div>
 
-        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px', borderTop: '2.5px solid #10B981' }}>
+        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>{t('workloads.kpi.readyPods')}</span>
             <Box size={14} color="#10B981" />
@@ -348,7 +348,7 @@ export const WorkloadsPage = () => {
           </div>
         </div>
 
-        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px', borderTop: `2.5px solid ${totalRestartsCount === 0 ? '#10B981' : '#F59E0B'}` }}>
+        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>{t('workloads.kpi.restarts')}</span>
             <RotateCcw size={14} color={totalRestartsCount === 0 ? '#10B981' : '#F59E0B'} />
@@ -366,7 +366,7 @@ export const WorkloadsPage = () => {
           </div>
         </div>
 
-        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px', borderTop: '2.5px solid #3B82F6' }}>
+        <div className="dash-card" style={{ padding: '11px 14px', borderRadius: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>{t('workloads.kpi.namespaces')}</span>
             <CheckCircle2 size={14} color="#3B82F6" />

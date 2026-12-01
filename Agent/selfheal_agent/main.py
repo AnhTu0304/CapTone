@@ -57,7 +57,7 @@ ALLOWED_HEALING_ACTIONS = {
     "REPLACE_POD", "REPLACE POD",
     "SCALE_REPLICAS", "SCALE_DEPLOYMENT", "SCALE REPLICAS",
     "ROLLBACK_DEPLOYMENT", "ROLLBACK", "ROLLBACK DEPLOYMENT",
-    "CLEANUP_STORAGE", "CLEANUP_DISK", "CLEANUP STORAGE",
+    "CLEANUP_STORAGE", "CLEANUP_TEMP_FILES", "CLEANUP_TEMPORARY_FILES", "CLEANUP_DISK", "CLEANUP STORAGE", "CLEANUP TEMP FILES",
     "DRAIN_NODE", "CORDON_AND_DRAIN", "DRAIN NODE",
     "TEMPORARY_IP_BLOCK", "BLOCK_IP_TEMP", "BLOCK_IP", "IP_BLOCK", "BLOCK_SUSPICIOUS_IP", "TEMPORARY IP BLOCK",
     "UNBLOCK_IP", "REMOVE_IP_BLOCK", "DELETE_IP_BLOCK",
@@ -1001,7 +1001,7 @@ class AgentService:
                                 if p_ip and p_n.startswith(f"{target_name}-"):
                                     try:
                                         req = urllib.request.Request(f"http://{p_ip}:8080/api/chaos/reset-disk", method="POST")
-                                        urllib.request.urlopen(req, timeout=1.0).close()
+                                        urllib.request.urlopen(req, timeout=2.5).close()
                                     except Exception:
                                         pass
                         except Exception as reset_err:

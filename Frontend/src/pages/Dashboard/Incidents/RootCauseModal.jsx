@@ -2656,7 +2656,6 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
                       backgroundColor: '#FFFFFF',
                       borderRadius: '12px',
                       border: '1px solid #A7F3D0',
-                      borderTop: '2.5px solid #059669',
                       padding: '12px 14px',
                       boxShadow: '0 2px 10px rgba(16, 185, 129, 0.06)',
                       display: 'flex',
@@ -3077,7 +3076,7 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
                   )}
                   {metricSummary && (
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: '8px' }}>
-                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderTop: '2px solid #10B981' }}>
+                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0' }}>
                         <div style={{ fontSize: '0.64rem', fontWeight: 700, color: '#64748B' }}>CPU (%)</div>
                         <div style={{ fontSize: '0.9rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: '#0F172A', marginTop: '2px' }}>
                           {metricSummary.cpu.current}%
@@ -3085,7 +3084,7 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
                         <div style={{ fontSize: '0.64rem', color: '#64748B' }}>{t('rootCause.tabIo.peakPrefix', { val: `${metricSummary.cpu.max}%` })}</div>
                       </div>
 
-                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderTop: '2px solid #3B82F6' }}>
+                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0' }}>
                         <div style={{ fontSize: '0.64rem', fontWeight: 700, color: '#64748B' }}>RAM (%)</div>
                         <div style={{ fontSize: '0.9rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: '#0F172A', marginTop: '2px' }}>
                           {metricSummary.ram.current}%
@@ -3093,7 +3092,7 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
                         <div style={{ fontSize: '0.64rem', color: '#64748B' }}>{t('rootCause.tabIo.peakPrefix', { val: `${metricSummary.ram.max}%` })}</div>
                       </div>
 
-                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderTop: '2px solid #F59E0B' }}>
+                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0' }}>
                         <div style={{ fontSize: '0.64rem', fontWeight: 700, color: '#64748B' }}>DISK (%)</div>
                         <div style={{ fontSize: '0.9rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: '#0F172A', marginTop: '2px' }}>
                           {metricSummary.disk.current}%
@@ -3101,7 +3100,7 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
                         <div style={{ fontSize: '0.64rem', color: '#64748B' }}>{t('rootCause.tabIo.peakPrefix', { val: `${metricSummary.disk.max}%` })}</div>
                       </div>
 
-                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderTop: '2px solid #8B5CF6' }}>
+                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0' }}>
                         <div style={{ fontSize: '0.64rem', fontWeight: 700, color: '#64748B' }}>{t('rootCause.tabIo.latencyLabel')}</div>
                         <div style={{ fontSize: '0.9rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: '#0F172A', marginTop: '2px' }}>
                           {metricSummary.latency.current}ms
@@ -3109,7 +3108,7 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
                         <div style={{ fontSize: '0.64rem', color: '#64748B' }}>{t('rootCause.tabIo.peakPrefix', { val: `${metricSummary.latency.max}ms` })}</div>
                       </div>
 
-                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderTop: '2px solid #06B6D4' }}>
+                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0' }}>
                         <div style={{ fontSize: '0.64rem', fontWeight: 700, color: '#64748B' }}>REQ RATE</div>
                         <div style={{ fontSize: '0.9rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: '#0F172A', marginTop: '2px' }}>
                           {metricSummary.request_rate.current} <span style={{ fontSize: '0.65rem', fontWeight: 600 }}>r/s</span>
@@ -3117,7 +3116,7 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
                         <div style={{ fontSize: '0.64rem', color: '#64748B' }}>{t('rootCause.tabIo.peakPrefix', { val: metricSummary.request_rate.max })}</div>
                       </div>
 
-                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: metricSummary.http_5xx_rate.max > 0 ? '#FEF2F2' : '#F8FAFC', border: metricSummary.http_5xx_rate.max > 0 ? '1px solid #FECACA' : '1px solid #E2E8F0', borderTop: '2px solid #EF4444' }}>
+                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: metricSummary.http_5xx_rate.max > 0 ? '#FEF2F2' : '#F8FAFC', border: metricSummary.http_5xx_rate.max > 0 ? '1px solid #FECACA' : '1px solid #E2E8F0' }}>
                         <div style={{ fontSize: '0.64rem', fontWeight: 700, color: metricSummary.http_5xx_rate.max > 0 ? '#DC2626' : '#64748B' }}>{t('rootCause.tabIo.errors5xxLabel')}</div>
                         <div style={{ fontSize: '0.9rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: '#0F172A', marginTop: '2px' }}>
                           {metricSummary.http_5xx_rate.current}%
@@ -3125,7 +3124,7 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
                         <div style={{ fontSize: '0.64rem', color: '#B91C1C' }}>{t('rootCause.tabIo.peakPrefix', { val: `${metricSummary.http_5xx_rate.max}%` })}</div>
                       </div>
 
-                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderTop: '2px solid #EC4899' }}>
+                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0' }}>
                         <div style={{ fontSize: '0.64rem', fontWeight: 700, color: '#64748B' }}>RESTARTS</div>
                         <div style={{ fontSize: '0.9rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: '#0F172A', marginTop: '2px' }}>
                           {metricSummary.pod_restart_count}
@@ -3133,7 +3132,7 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
                         <div style={{ fontSize: '0.64rem', color: '#64748B' }}>{t('rootCause.tabIo.k8sRestarts')}</div>
                       </div>
 
-                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0', borderTop: '2px solid #6366F1' }}>
+                      <div style={{ padding: '8px 10px', borderRadius: '9px', backgroundColor: '#F8FAFC', border: '1px solid #E2E8F0' }}>
                         <div style={{ fontSize: '0.64rem', fontWeight: 700, color: '#64748B' }}>REPLICAS</div>
                         <div style={{ fontSize: '0.9rem', fontWeight: 800, fontFamily: 'var(--font-mono)', color: '#0F172A', marginTop: '2px' }}>
                           {metricSummary.replica_count}

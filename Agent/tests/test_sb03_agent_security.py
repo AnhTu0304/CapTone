@@ -196,3 +196,21 @@ def test_phase3_agent_log_redaction_filter():
     assert "RedisPass99" not in rendered
     assert "cap_[REDACTED]" in redact_sensitive_data("agent token cap_abcdef123456")
 
+
+def test_cleanup_temp_files_allowed_by_security_guard():
+    agent = _make_agent(enable_healing=True)
+    res = agent._execute_action_sync(
+        ExecuteActionPayload(
+            type="execute_action",
+            data=ExecuteActionData(
+                action_id="cleanup-temp-1",
+                action_type="CLEANUP_TEMP_FILES",
+                target_name="ecommerce-store-app",
+                namespace="test-lab",
+            ),
+        )
+    )
+    assert res.data.status == "COMPLETED"
+    agent.apps_v1.patch_namespaced_deployment.assert_called()
+
+

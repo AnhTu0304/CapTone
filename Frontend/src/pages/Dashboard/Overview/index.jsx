@@ -149,7 +149,7 @@ export const mergePolledPredictions = (prevList = [], dbList = []) => {
   return merged;
 };
 
-const areEntityListsEquivalent = (prevList, nextList) => {
+export const areEntityListsEquivalent = (prevList, nextList) => {
   if (!Array.isArray(prevList) || !Array.isArray(nextList) || prevList.length !== nextList.length) {
     return false;
   }
@@ -159,9 +159,18 @@ const areEntityListsEquivalent = (prevList, nextList) => {
     if (
       a?.id !== b?.id ||
       a?.status !== b?.status ||
+      a?.execution_status !== b?.execution_status ||
+      a?.approval_status !== b?.approval_status ||
       a?.updated_at !== b?.updated_at ||
       a?.resolved_at !== b?.resolved_at ||
-      a?.last_occurred_at !== b?.last_occurred_at
+      a?.completed_at !== b?.completed_at ||
+      a?.verified_at !== b?.verified_at ||
+      a?.last_occurred_at !== b?.last_occurred_at ||
+      a?.is_active !== b?.is_active ||
+      a?.result?.agent_status !== b?.result?.agent_status ||
+      a?.verification_result !== b?.verification_result ||
+      a?.verification?.verification_result !== b?.verification?.verification_result ||
+      a?.verification?.verified_at !== b?.verification?.verified_at
     ) {
       return false;
     }
@@ -1648,10 +1657,16 @@ export const OverviewPage = () => {
     const successRate = completedCount > 0 ? Math.round((succeededCount / completedCount) * 100) : null;
     const latestCompletedAction =
       [...actionTimeline].reverse().find((a) => a.isVerifiedRecovered || a.isFailedOrUnrecovered || a.isVerifying) || null;
-    const effectiveLatestAutoAction =
+    const baseLatestAutoAction =
       latestAutoAction ||
       [...actionTimeline].reverse().find((a) => ['AUTO', 'AUTOMATIC', 'AUTONOMOUS', ''].includes(String(a.execution_mode || '').toUpperCase())) ||
       null;
+    const timelineMatchForAuto = baseLatestAutoAction?.id
+      ? actionTimeline.find((a) => a.id === baseLatestAutoAction.id)
+      : null;
+    const effectiveLatestAutoAction = timelineMatchForAuto
+      ? { ...baseLatestAutoAction, ...timelineMatchForAuto }
+      : baseLatestAutoAction;
 
     // Phân tích bằng chứng thật từ rca_analyses.analysis_result cho 4 tác tử ở Cột 04 (không dùng chữ cứng)
     const rawAnalysisSrc = activeIncidentDetail?.analysis_result || activeOpenIncident?.analysis_result || null;
@@ -2168,7 +2183,7 @@ export const OverviewPage = () => {
                 onMouseEnter={(e) => {
                   e.currentTarget.style.transform = 'translateY(-1.5px)';
                   e.currentTarget.style.boxShadow = '0 8px 20px rgba(15, 23, 42, 0.08)';
-                  e.currentTarget.style.borderColor = card.accent;
+                  e.currentTarget.style.borderColor = '#CBD5E1';
                 }}
                 onMouseLeave={(e) => {
                   e.currentTarget.style.transform = 'translateY(0)';
@@ -2176,18 +2191,6 @@ export const OverviewPage = () => {
                   e.currentTarget.style.borderColor = 'rgba(226, 232, 240, 0.95)';
                 }}
               >
-                {/* Thanh nhấn sắc mảnh ở đỉnh thẻ */}
-                <span
-                  style={{
-                    position: 'absolute',
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    height: '2.5px',
-                    background: `linear-gradient(90deg, ${card.accent} 0%, ${card.accent}55 100%)`,
-                  }}
-                />
-
                 {/* Hàng tiêu đề + Biểu tượng */}
                 <div
                   style={{

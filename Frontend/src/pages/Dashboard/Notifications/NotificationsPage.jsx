@@ -199,7 +199,7 @@ export const NotificationsPage = () => {
 
       {/* Hàng 3 Thẻ KPI Tóm Tắt Thông Báo */}
       <div className="dash-grid-3 notif-kpi-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '12px' }}>
-        <div style={{ backgroundColor: '#FFFFFF', border: '1px solid rgba(226, 232, 240, 0.95)', borderTop: '2.5px solid #059669', borderRadius: '12px', padding: '11px 14px', boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)' }}>
+        <div style={{ backgroundColor: '#FFFFFF', border: '1px solid rgba(226, 232, 240, 0.95)', borderRadius: '12px', padding: '11px 14px', boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>
               {t('notifications.kpis.totalLabel')}
@@ -212,7 +212,7 @@ export const NotificationsPage = () => {
           </div>
         </div>
 
-        <div style={{ backgroundColor: '#FFFFFF', border: '1px solid rgba(226, 232, 240, 0.95)', borderTop: `2.5px solid ${unreadCount > 0 ? '#EF4444' : '#10B981'}`, borderRadius: '12px', padding: '11px 14px', boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)' }}>
+        <div style={{ backgroundColor: '#FFFFFF', border: '1px solid rgba(226, 232, 240, 0.95)', borderRadius: '12px', padding: '11px 14px', boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>
               {t('notifications.kpis.unreadLabel')}
@@ -227,7 +227,7 @@ export const NotificationsPage = () => {
           </div>
         </div>
 
-        <div style={{ backgroundColor: '#FFFFFF', border: '1px solid rgba(226, 232, 240, 0.95)', borderTop: '2.5px solid #3B82F6', borderRadius: '12px', padding: '11px 14px', boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)' }}>
+        <div style={{ backgroundColor: '#FFFFFF', border: '1px solid rgba(226, 232, 240, 0.95)', borderRadius: '12px', padding: '11px 14px', boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#64748B', letterSpacing: '0.02em' }}>
               {t('notifications.kpis.readLabel')}
@@ -402,7 +402,6 @@ export const NotificationsPage = () => {
                       : n.severity === 'CRITICAL'
                       ? 'rgba(220, 38, 38, 0.05)'
                       : 'rgba(5, 150, 105, 0.03)',
-                    borderLeft: !isRead && n.severity === 'CRITICAL' ? '4px solid #DC2626' : '4px solid transparent',
                     display: 'flex',
                     alignItems: 'flex-start',
                     justifyContent: 'space-between',
