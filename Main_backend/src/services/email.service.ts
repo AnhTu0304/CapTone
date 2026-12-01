@@ -67,25 +67,27 @@ export class EmailService {
    * Khởi tạo hoặc lấy Transporter hiện tại của nodemailer với cấu hình timeout và STARTTLS
    */
   private static getTransporter(): Transporter | null {
+    if (this.transporter) {
+      return this.transporter;
+    }
+
     if (!config.email.user || !config.email.pass) {
       return null;
     }
 
-    if (!this.transporter) {
-      this.transporter = nodemailer.createTransport({
-        host: config.email.host,
-        port: config.email.port,
-        secure: config.email.secure,
-        requireTLS: !config.email.secure && config.email.port === 587,
-        connectionTimeout: 10000, // 10 giây tránh treo request khi nghẽn mạng
-        greetingTimeout: 10000,
-        socketTimeout: 15000,
-        auth: {
-          user: config.email.user,
-          pass: config.email.pass,
-        },
-      });
-    }
+    this.transporter = nodemailer.createTransport({
+      host: config.email.host,
+      port: config.email.port,
+      secure: config.email.secure,
+      requireTLS: !config.email.secure && config.email.port === 587,
+      connectionTimeout: 10000, // 10 giây tránh treo request khi nghẽn mạng
+      greetingTimeout: 10000,
+      socketTimeout: 15000,
+      auth: {
+        user: config.email.user,
+        pass: config.email.pass,
+      },
+    });
 
     return this.transporter;
   }
