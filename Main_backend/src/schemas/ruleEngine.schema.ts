@@ -19,6 +19,9 @@ export const RuleEngineInputSchema = z.object({
   root_cause: z.string().optional(),
   restart_delta: z.number().int().min(0).optional(),
   active_pod_issue: z.boolean().optional(),
+  desired_replicas: z.number().int().min(0).optional().nullable(),
+  available_replicas: z.number().int().min(0).optional().nullable(),
+  network_unavailable: z.boolean().optional(),
 });
 
 export type TelemetryMetrics = z.infer<typeof TelemetryMetricsSchema>;

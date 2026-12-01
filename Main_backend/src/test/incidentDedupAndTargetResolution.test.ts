@@ -156,4 +156,33 @@ describe('Incident Deduplication, Rule 5 Delta Restarts & K8s Target Resolution'
     assert.strictEqual(resolved.namespace, 'test-lab');
     assert.strictEqual(resolved.workloadType, 'StatefulSet');
   });
+
+  test('Rule 7 and Rule 8 trigger INSUFFICIENT_REPLICAS and NETWORK_DEGRADATION even on low metrics', () => {
+    const resRep = RuleEngineService.evaluate({
+      service_id: 'ecommerce-store-app',
+      metrics: { ...baseMetrics, cpu: 15, latency: 80, pod_restart_count: 0 },
+      pod_status: 'Running',
+      restart_delta: 0,
+      active_pod_issue: false,
+      k8s_events: [],
+      desired_replicas: 3,
+      available_replicas: 1,
+    });
+    assert.strictEqual(resRep.requires_rca, true);
+    assert.ok(resRep.anomalies.includes('INSUFFICIENT_REPLICAS'));
+    assert.strictEqual(resRep.severity, 'HIGH');
+
+    const resNet = RuleEngineService.evaluate({
+      service_id: 'ecommerce-store-app',
+      metrics: { ...baseMetrics, cpu: 15, latency: 80, pod_restart_count: 0 },
+      pod_status: 'Running',
+      restart_delta: 0,
+      active_pod_issue: false,
+      k8s_events: [],
+      network_unavailable: true,
+    });
+    assert.strictEqual(resNet.requires_rca, true);
+    assert.ok(resNet.anomalies.includes('NETWORK_DEGRADATION'));
+    assert.strictEqual(resNet.severity, 'HIGH');
+  });
 });

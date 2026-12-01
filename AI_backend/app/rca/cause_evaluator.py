@@ -559,6 +559,58 @@ class CauseEvaluator:
                 explanation="Ứng dụng gặp sự cố sập nội bộ nghiêm trọng (Panic/Fatal Crash) kèm tỷ lệ lỗi HTTP 5xx cao.",
             )
 
+        has_tight_probe_cfg = EvidenceType.PROBE_CONFIG_TIGHT in ev_types
+        has_healthy_probe_target = bool(
+            payload
+            and payload.health_check
+            and str(getattr(payload.health_check, "status", "") or "").strip().lower() in {"up", "ok", "healthy", "true"}
+        )
+        metrics_ok_for_probe = (
+            payload is None
+            or payload.metrics is None
+            or (
+                payload.metrics.cpu < 80.0
+                and payload.metrics.ram < 85.0
+                and payload.metrics.http_5xx_rate < 5.0
+            )
+        )
+        if (
+            has_probe_failed
+            and (has_tight_probe_cfg or has_healthy_probe_target)
+            and not has_crashloop
+            and not has_crash_log
+            and not has_oom_killed
+            and not has_oom_log
+            and metrics_ok_for_probe
+        ):
+            probe_for = [
+                e.description for e in valid_evs
+                if e.evidence_type in {
+                    EvidenceType.PROBE_CONFIG_TIGHT,
+                    EvidenceType.LIVENESS_PROBE_FAILED,
+                    EvidenceType.READINESS_PROBE_FAILED,
+                    EvidenceType.PROBE_TIMEOUT,
+                }
+            ]
+            if has_healthy_probe_target:
+                probe_for.append("Endpoint kiểm tra sức khỏe (/health) vẫn phản hồi UP/200 trong khi CPU/RAM/5xx đều bình thường")
+            return CauseEvaluationResult(
+                cause_code="probe_configuration_error",
+                cause_label=self.CAUSE_LABELS["probe_configuration_error"],
+                cause_label_vi=self.CAUSE_LABELS_VI["probe_configuration_error"],
+                evidence_status="CONFIRMED" if has_tight_probe_cfg else "PROBABLE",
+                confidence=0.90 if has_tight_probe_cfg else 0.80,
+                evidence_for=list(dict.fromkeys(probe_for)),
+                evidence_against=[],
+                missing_evidence=[] if has_tight_probe_cfg else ["Chưa lấy được spec timeoutSeconds/initialDelaySeconds chi tiết của YAML Probe"],
+                related_risks=related_risks,
+                symptoms=symptoms,
+                explanation=(
+                    "Cấu hình ngưỡng Readiness/Liveness Probe quá chặt hoặc lệch so với thời gian đáp ứng thực tế trong khi tài nguyên và ứng dụng vẫn khỏe; "
+                    "không tự restart Pod mà cần điều chỉnh lại cấu hình Probe trong Deployment YAML."
+                ),
+            )
+
         # Diagnosed as unstable_pod ONLY when there is actual structural instability:
         # e.g., CrashLoopBackOff, or high restart count (>= 3), or restart count >= 1 with probe failure
         has_structural_instability = (
@@ -686,6 +738,61 @@ class CauseEvaluator:
                 related_risks=related_risks,
                 symptoms=symptoms,
                 explanation="Lưu lượng yêu cầu dịch vụ tăng cao đột biến gây quá tải tài nguyên xử lý.",
+            )
+
+        # ----------------------------------------------------
+        # 6.5 EVALUATE: NETWORK_DEGRADATION
+        # ----------------------------------------------------
+        has_node_net_unavail = EvidenceType.NODE_NETWORK_UNAVAILABLE in ev_types
+        has_net_signal = EvidenceType.NETWORK_DEGRADATION_SIGNAL in ev_types
+        if has_node_net_unavail or has_net_signal:
+            net_for = [
+                e.description for e in valid_evs
+                if e.evidence_type in {
+                    EvidenceType.NODE_NETWORK_UNAVAILABLE,
+                    EvidenceType.NETWORK_DEGRADATION_SIGNAL,
+                    EvidenceType.HIGH_LATENCY,
+                }
+            ]
+            return CauseEvaluationResult(
+                cause_code="network_degradation",
+                cause_label=self.CAUSE_LABELS["network_degradation"],
+                cause_label_vi=self.CAUSE_LABELS_VI["network_degradation"],
+                evidence_status="CONFIRMED" if has_node_net_unavail else "PROBABLE",
+                confidence=0.92 if has_node_net_unavail else 0.80,
+                evidence_for=list(dict.fromkeys(net_for)),
+                evidence_against=[],
+                missing_evidence=[] if has_node_net_unavail else ["Cần kiểm tra thêm log CNI / tình trạng kết nối liên-Node"],
+                related_risks=related_risks,
+                symptoms=symptoms,
+                explanation=(
+                    "Phát hiện suy giảm kết nối mạng tầng cụm/Node Kubernetes (NetworkUnavailable hoặc lỗi CNI/mất gói), "
+                    "khác với lỗi nội bộ ứng dụng hay đứt kết nối đơn lẻ tới DB."
+                ),
+            )
+
+        # ----------------------------------------------------
+        # 6.6 EVALUATE: INSUFFICIENT_REPLICAS (before latency-only service_degradation so surviving pods taking latency don't mask missing replicas)
+        # ----------------------------------------------------
+        if EvidenceType.INSUFFICIENT_REPLICAS in ev_types:
+            rep_for = [
+                e.description for e in valid_evs
+                if e.evidence_type == EvidenceType.INSUFFICIENT_REPLICAS
+            ]
+            rep_ev = next((e for e in valid_evs if e.evidence_type == EvidenceType.INSUFFICIENT_REPLICAS), None)
+            avail_zero = bool(rep_ev and isinstance(rep_ev.value, dict) and rep_ev.value.get("available_replicas") == 0)
+            return CauseEvaluationResult(
+                cause_code="insufficient_replicas",
+                cause_label=self.CAUSE_LABELS["insufficient_replicas"],
+                cause_label_vi=self.CAUSE_LABELS_VI["insufficient_replicas"],
+                evidence_status="CONFIRMED",
+                confidence=0.92 if avail_zero else 0.88,
+                evidence_for=rep_for,
+                evidence_against=[],
+                missing_evidence=[],
+                related_risks=related_risks,
+                symptoms=symptoms,
+                explanation="Số lượng Pod sẵn sàng thấp hơn số replica cấu hình mong muốn; cần mở rộng hoặc khôi phục đủ số bản sao phục vụ.",
             )
 
         # ----------------------------------------------------

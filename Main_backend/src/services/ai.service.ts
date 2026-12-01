@@ -189,6 +189,9 @@ const CAUSE_TO_INCIDENT_TYPE: Record<string, string> = {
   'Service performance degradation': 'HIGH_LATENCY',
   'Insufficient available replicas': 'INSUFFICIENT_REPLICAS',
   'Kubernetes scheduling failure': 'SCHEDULING_FAILURE',
+  'Probe configuration error': 'PROBE_CONFIGURATION_ERROR',
+  'Network degradation': 'NETWORK_DEGRADATION',
+  'Database cache allocation (WiredTiger/Buffer Pool)': 'DATABASE_CACHE_UTILIZATION',
   'Workload underutilized (scale down opportunity)': 'SCALE_DOWN_CANDIDATE',
 };
 
@@ -257,6 +260,27 @@ function buildSpecificIncidentTitle(
       return `Pod khởi động lại liên tục (${restarts} lần) on ${serviceId}`;
     }
     return `Pod ứng dụng bất ổn định on ${serviceId}`;
+  }
+  if (normType === 'INSUFFICIENT_REPLICAS' || cause === 'Insufficient available replicas') {
+    return `Thiếu số lượng Pod bản sao (Insufficient Replicas) on ${serviceId}`;
+  }
+  if (normType === 'PROBE_CONFIGURATION_ERROR' || cause === 'Probe configuration error') {
+    return `Lỗi cấu hình Liveness/Readiness Probe on ${serviceId}`;
+  }
+  if (normType === 'NETWORK_DEGRADATION' || cause === 'Network degradation') {
+    return `Suy giảm kết nối mạng cụm (Network Degradation) on ${serviceId}`;
+  }
+  if (normType === 'SCHEDULING_FAILURE' || cause === 'Kubernetes scheduling failure') {
+    return `Lỗi lập lịch điều phối Pod (FailedScheduling) on ${serviceId}`;
+  }
+  if (normType === 'DEPENDENCY_FAILURE' || cause === 'Upstream dependency failure') {
+    return `Lỗi dịch vụ phụ thuộc thượng nguồn on ${serviceId}`;
+  }
+  if (
+    normType === 'SCALE_DOWN_CANDIDATE' ||
+    cause === 'Workload underutilized (scale down opportunity)'
+  ) {
+    return `Tài nguyên làm việc dư thừa - Có thể thu hẹp on ${serviceId}`;
   }
 
   return `${cause} on ${serviceId}`;
@@ -1057,6 +1081,9 @@ export class AiService {
     }
     if ((input as any).prediction) {
       rcaPayload.prediction = (input as any).prediction;
+    }
+    if ((input as any).health_check) {
+      rcaPayload.health_check = (input as any).health_check;
     }
 
     if (!rcaPayload.pod_id) {

@@ -161,6 +161,7 @@ export class TelemetryAggregatorService {
     );
 
     let settlingCutoff: Date | null = null;
+    let latestRecoveryAt: Date | null = null;
     const pickLaterDate = (current: Date | null, candidate: Date | null): Date | null => {
       if (!candidate || isNaN(candidate.getTime())) return current;
       if (!current || candidate.getTime() > current.getTime()) return candidate;
@@ -225,6 +226,7 @@ export class TelemetryAggregatorService {
       );
       for (const recAt of recoveryDates) {
         if (recAt && !isNaN(recAt.getTime())) {
+          latestRecoveryAt = pickLaterDate(latestRecoveryAt, recAt);
           settlingCutoff = pickLaterDate(settlingCutoff, new Date(recAt.getTime() + 15000));
         }
       }
@@ -293,6 +295,7 @@ export class TelemetryAggregatorService {
     let workloadClusterId: string | undefined = clusterId;
     let allPods: any[] = [];
     let healthyRunningPodCount = 0;
+    let latestPodObservedAt: Date | null = null;
 
     try {
       let podQuery = `SELECT 
@@ -370,11 +373,17 @@ export class TelemetryAggregatorService {
             hasFailingContainer,
             isHealthyPod,
             allContainersReady,
+            nonInit,
           };
         });
 
         const hasHealthySibling = evalPods.some((p) => p.isHealthyPod);
         healthyRunningPodCount = evalPods.filter((p) => p.isHealthyPod).length;
+        for (const p of evalPods) {
+          if (p.row?.observed_at) {
+            latestPodObservedAt = pickLaterDate(latestPodObservedAt, new Date(p.row.observed_at));
+          }
+        }
 
         const nonHealthyNonTerminating = evalPods.find((p) => !p.isHealthyPod && !p.isTerminating);
         const firstNonTerminating = evalPods.find((p) => !p.isTerminating);
@@ -438,7 +447,7 @@ export class TelemetryAggregatorService {
         }
 
         allPods = evalPods.map((item, idx) => {
-          const { row, rawStatus, isTerminating, isHealthyPod } = item;
+          const { row, rawStatus, isTerminating, isHealthyPod, nonInit } = item;
           const isSuspected = row.pod_name === podId || idx === 0;
           let termination: any = undefined;
           if (isSuspected && (!isHealthyPod || isOomKilled) && (lastExitCode || isOomKilled)) {
@@ -471,6 +480,7 @@ export class TelemetryAggregatorService {
 
           const effectiveHealthy = isTerminating && hasHealthySibling ? true : isHealthyPod;
           const pMetrics = podMetricsMap.get(row.pod_name) || podMetricsMap.get(row.pod_id);
+          const containerProbeConfig = (nonInit || []).find((c: any) => c?.probe_config)?.probe_config;
           return {
             pod_id: row.pod_id,
             pod_name: row.pod_name,
@@ -481,6 +491,7 @@ export class TelemetryAggregatorService {
             termination,
             mongodb_cluster_health: mongodbHealth,
             storage_pvc: storagePvc,
+            ...(containerProbeConfig ? { probe_config: containerProbeConfig } : {}),
             cpu_usage_pct: pMetrics ? pMetrics.cpu : (latestMetrics ? Number(latestMetrics.cpu || 0) : undefined),
             ram_usage_pct: pMetrics ? pMetrics.ram : (latestMetrics ? Number(latestMetrics.ram || 0) : undefined),
             request_rate: pMetrics ? pMetrics.request_rate : (latestMetrics ? Number(latestMetrics.request_rate || 0) : undefined),
@@ -576,7 +587,7 @@ export class TelemetryAggregatorService {
       const depClusterFilter = workloadClusterId ? 'AND w.cluster_id::text = $3' : '';
       if (workloadClusterId) depParams.push(workloadClusterId);
       const deplRes = await pool.query(
-        `SELECT d.desired_replicas, d.available_replicas 
+        `SELECT d.desired_replicas, d.available_replicas, d.ready_replicas, d.updated_at AS dep_updated_at
          FROM deployments d 
          JOIN workloads w ON w.id = d.workload_id 
          WHERE (w.name = $1 OR w.name = $2) ${depClusterFilter}
@@ -587,6 +598,34 @@ export class TelemetryAggregatorService {
       if (deplRes.rows.length > 0) {
         desiredReplicas = deplRes.rows[0].desired_replicas;
         availableReplicas = deplRes.rows[0].available_replicas;
+        const depUpdatedAtRaw = deplRes.rows[0].dep_updated_at ? new Date(deplRes.rows[0].dep_updated_at) : null;
+        const depUpdatedAt = depUpdatedAtRaw && !isNaN(depUpdatedAtRaw.getTime()) ? depUpdatedAtRaw : null;
+        if (
+          desiredReplicas != null &&
+          desiredReplicas > 0 &&
+          availableReplicas != null &&
+          availableReplicas < desiredReplicas
+        ) {
+          const recoveredAfterSnapshot = Boolean(
+            latestRecoveryAt && (!depUpdatedAt || latestRecoveryAt.getTime() > depUpdatedAt.getTime())
+          );
+          const podsShowRecoveredAfterSnapshot = Boolean(
+            healthyRunningPodCount >= desiredReplicas &&
+            !podIssueActive &&
+            latestPodObservedAt &&
+            (!depUpdatedAt || latestPodObservedAt.getTime() > depUpdatedAt.getTime())
+          );
+          if (recoveredAfterSnapshot || podsShowRecoveredAfterSnapshot) {
+            const reconciledAvail = Math.max(
+              availableReplicas,
+              Math.min(desiredReplicas, healthyRunningPodCount || desiredReplicas)
+            );
+            console.log(
+              `ℹ️ [TelemetryAggregator] Reconciled stale deployments.available_replicas for '${serviceId}': ${availableReplicas} -> ${reconciledAvail} (desired=${desiredReplicas}, recoveredAfterSnapshot=${recoveredAfterSnapshot}, healthyPods=${healthyRunningPodCount})`
+            );
+            availableReplicas = reconciledAvail;
+          }
+        }
       }
     } catch (e) {
       console.warn('[TelemetryAggregator] Could not query deployment replicas:', e);
@@ -755,6 +794,16 @@ export class TelemetryAggregatorService {
     const [gruPrediction, rcaContext] = await Promise.all([gruPromise, rcaContextPromise]);
 
     // 3. Evaluate Rule Engine on normalized delta snapshot + live active K8s context
+    const targetNodeNames = new Set(
+      (rcaContext.all_pods || []).map((p: any) => p?.node_name).filter(Boolean)
+    );
+    const hasTargetNodeNetworkUnavailable = Boolean(
+      (rcaContext.nodes || []).some(
+        (n: any) =>
+          Boolean(n?.conditions?.NetworkUnavailable) &&
+          (targetNodeNames.size === 0 || targetNodeNames.has(n?.node_name))
+      )
+    );
     const ruleEvaluation = RuleEngineService.evaluate({
       service_id: serviceId,
       metrics: latestMetrics,
@@ -762,6 +811,9 @@ export class TelemetryAggregatorService {
       restart_delta: windowRestartTotal,
       active_pod_issue: rcaContext.active_pod_issue,
       k8s_events: rcaContext.active_k8s_events ?? [],
+      desired_replicas: rcaContext.desired_replicas ?? null,
+      available_replicas: rcaContext.available_replicas ?? null,
+      network_unavailable: hasTargetNodeNetworkUnavailable,
     });
 
     // 5. Determine whether to trigger RCA
@@ -882,7 +934,11 @@ export class TelemetryAggregatorService {
       } else if (ruleEvaluation.anomalies.includes('TRAFFIC_SURGE')) {
         riskType = 'TRAFFIC_OVERLOAD';
         confidence = 0.85;
-      } else if (ruleEvaluation.anomalies.includes('POD_INSTABILITY')) {
+      } else if (
+        ruleEvaluation.anomalies.includes('POD_INSTABILITY') ||
+        ruleEvaluation.anomalies.includes('INSUFFICIENT_REPLICAS') ||
+        ruleEvaluation.anomalies.includes('NETWORK_DEGRADATION')
+      ) {
         if (
           gruPrediction?.primary_risk &&
           gruPrediction.primary_risk !== 'NONE' &&

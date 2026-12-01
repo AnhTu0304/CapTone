@@ -82,7 +82,7 @@ class EvidenceValidator:
                 continue
 
             # D. Resource Identity & Pod UID Check (DEF-01 / A03 / A04 / A14)
-            if target_pod_uid:
+            if target_pod_uid and ev.source != EvidenceSource.NODE_CONDITION and ev.resource_kind != "Node":
                 if ev.target_uid:
                     if ev.target_uid == target_pod_uid:
                         ev.metadata["is_current_pod"] = True

@@ -95,6 +95,7 @@ class SeverityEvaluator:
             EvidenceType.OOM_KILLED in ev_types
             or EvidenceType.CRASH_LOOP_BACKOFF in ev_types
             or EvidenceType.STORAGE_CAPACITY_EXHAUSTED in ev_types
+            or EvidenceType.NODE_NETWORK_UNAVAILABLE in ev_types
         ):
             return "HIGH"
 
@@ -107,7 +108,13 @@ class SeverityEvaluator:
             if metrics.cpu >= 90.0 or metrics.ram >= 90.0:
                 return "MEDIUM"
 
-        if cause_code in {"service_degradation", "traffic_overload", "unstable_pod"}:
+        if cause_code in {"service_degradation", "traffic_overload", "unstable_pod", "network_degradation"}:
+            return "MEDIUM"
+        if cause_code == "probe_configuration_error" and (
+            EvidenceType.LIVENESS_PROBE_FAILED in ev_types
+            or EvidenceType.READINESS_PROBE_FAILED in ev_types
+            or (kubernetes_raw and getattr(kubernetes_raw, "restart_count", 0) > 0)
+        ):
             return "MEDIUM"
 
         # ----------------------------------------------------

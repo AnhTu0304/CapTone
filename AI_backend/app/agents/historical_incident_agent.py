@@ -26,6 +26,13 @@ CAUSE_ALIASES = {
     "UNSTABLE_APPLICATION_POD": "unstable_pod",
     "DEPLOYMENT_FAILURE": "deployment_failure",
     "INSUFFICIENT_REPLICAS": "insufficient_replicas",
+    "SCHEDULING_FAILURE": "scheduling_failure",
+    "DEPENDENCY_FAILURE": "dependency_failure",
+    "PROBE_CONFIGURATION_ERROR": "probe_configuration_error",
+    "NETWORK_DEGRADATION": "network_degradation",
+    "DATABASE_CACHE_UTILIZATION": "database_cache_utilization",
+    "UNDERUTILIZED": "underutilized",
+    "SCALE_DOWN_CANDIDATE": "underutilized",
 }
 
 SIGNAL_PATTERNS = {

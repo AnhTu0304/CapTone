@@ -63,6 +63,9 @@ export class RuleEngineService {
       root_cause,
       restart_delta,
       active_pod_issue,
+      desired_replicas,
+      available_replicas,
+      network_unavailable,
     } = input;
     const th = this.thresholds;
 
@@ -157,6 +160,27 @@ export class RuleEngineService {
       anomalies.push('DISK_SATURATION');
     }
 
+    // Rule 7: Insufficient Available Replicas (even when surviving pods show normal CPU/latency)
+    if (
+      desired_replicas != null &&
+      available_replicas != null &&
+      desired_replicas > 0 &&
+      available_replicas < desired_replicas
+    ) {
+      triggeredRules.push(
+        `Rule 7 [Insufficient Replicas]: available (${available_replicas}) < desired (${desired_replicas})`
+      );
+      anomalies.push('INSUFFICIENT_REPLICAS');
+    }
+
+    // Rule 8: Cluster / Node NetworkUnavailable condition
+    if (network_unavailable) {
+      triggeredRules.push(
+        `Rule 8 [Network Degradation]: host node reported NetworkUnavailable=True`
+      );
+      anomalies.push('NETWORK_DEGRADATION');
+    }
+
     // =========================================================================
     // 2. RULE EVALUATION (Multi-condition synthesis & Severity determination)
     // =========================================================================
@@ -166,6 +190,7 @@ export class RuleEngineService {
     if (
       hasOom ||
       hasCrashLoop ||
+      (available_replicas === 0 && (desired_replicas ?? 0) > 0) ||
       (anomalies.includes('MEMORY_PRESSURE') && anomalies.includes('POD_INSTABILITY')) ||
       (anomalies.includes('HTTP_5XX_SPIKE') && anomalies.includes('POD_INSTABILITY'))
     ) {
@@ -175,7 +200,9 @@ export class RuleEngineService {
       anomalies.includes('TRAFFIC_SURGE') ||
       anomalies.includes('HTTP_5XX_SPIKE') ||
       anomalies.includes('MEMORY_PRESSURE') ||
-      anomalies.includes('DISK_SATURATION')
+      anomalies.includes('DISK_SATURATION') ||
+      anomalies.includes('INSUFFICIENT_REPLICAS') ||
+      anomalies.includes('NETWORK_DEGRADATION')
     ) {
       severity = 'HIGH';
     } else if (anomalies.includes('POD_INSTABILITY')) {
@@ -194,7 +221,9 @@ export class RuleEngineService {
       anomalies.includes('POD_INSTABILITY') ||
       anomalies.includes('CPU_LATENCY_SATURATION') ||
       anomalies.includes('DISK_SATURATION') ||
-      anomalies.includes('TRAFFIC_SURGE');
+      anomalies.includes('TRAFFIC_SURGE') ||
+      anomalies.includes('INSUFFICIENT_REPLICAS') ||
+      anomalies.includes('NETWORK_DEGRADATION');
 
     // =========================================================================
     // 4. ACTION PROPOSAL (Proposal only, Safety Policy will validate)

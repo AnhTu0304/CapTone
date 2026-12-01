@@ -240,3 +240,53 @@ def test_probe_pod_http_preserves_reported_app_latency_and_rps() -> None:
     assert result["request_rate"] == 10.6
     assert result["latency"] >= 5005.0
     assert result["http_5xx_rate"] == 0.0
+
+
+def test_pods_collector_extracts_real_probe_config_fields() -> None:
+    mock_pod = MagicMock()
+    mock_pod.metadata.name = "web-probe-abc-123"
+    mock_pod.metadata.namespace = "test-lab"
+    mock_pod.metadata.uid = "uid-probe-1"
+    mock_pod.metadata.labels = {"app": "web-probe"}
+    mock_pod.metadata.creation_timestamp = None
+    mock_pod.metadata.deletion_timestamp = None
+    mock_pod.status.phase = "Running"
+    mock_pod.status.pod_ip = "10.244.0.22"
+    mock_pod.status.host_ip = "192.168.49.2"
+    mock_pod.status.qos_class = "Burstable"
+    mock_pod.status.start_time = None
+
+    cs = MagicMock()
+    cs.name = "store-server"
+    cs.ready = False
+    cs.started = True
+    cs.restart_count = 1
+    cs.image = "test:1.0"
+    mock_pod.status.container_statuses = [cs]
+    mock_pod.status.init_container_statuses = []
+
+    c_spec = MagicMock()
+    c_spec.name = "store-server"
+    c_spec.image = "test:1.0"
+    c_spec.resources.limits = {}
+    c_spec.ports = []
+    c_spec.liveness_probe.timeout_seconds = 1
+    c_spec.liveness_probe.period_seconds = 5
+    c_spec.liveness_probe.initial_delay_seconds = 2
+    c_spec.liveness_probe.failure_threshold = 1
+    c_spec.liveness_probe.success_threshold = 1
+    c_spec.liveness_probe.http_get.path = "/health"
+    c_spec.liveness_probe.http_get.port = 8080
+    c_spec.liveness_probe.http_get.scheme = "HTTP"
+    c_spec.readiness_probe = None
+    mock_pod.spec.containers = [c_spec]
+    mock_pod.spec.node_name = "minikube"
+
+    summary = PodsCollector(MagicMock())._parse_pod(mock_pod)
+    detail = summary.to_detail_dict()
+    probe_cfg = detail["containers"][0]["probe_config"]["liveness"]
+    assert probe_cfg["timeout_seconds"] == 1
+    assert probe_cfg["initial_delay_seconds"] == 2
+    assert probe_cfg["failure_threshold"] == 1
+    assert probe_cfg["path"] == "/health"
+    assert probe_cfg["port"] == 8080
