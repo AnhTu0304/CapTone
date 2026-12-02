@@ -69,10 +69,19 @@ export class AiModelRegistryService {
       status: shouldActivate ? 'ACTIVE' : 'STAGING',
     });
 
-    // If immediate activation requested, hot-reload active service
+    // If immediate activation requested, hot-reload active service using the UUID-prefixed stored filename
     if (shouldActivate) {
+      const storedFilename = createdModel.file_path
+        ? createdModel.file_path.split(/[/\\]/).pop()!
+        : fileName;
+      const hotReloadResult = await this.hotReloadAiBackend(storedFilename);
+      if (hotReloadResult?.success === false) {
+        throw new ApiError(
+          502,
+          `Mô hình đã lưu ở trạng thái STAGING nhưng kích hoạt AI Backend thất bại: ${hotReloadResult.error || 'Unknown error'}`
+        );
+      }
       await AiModelRegistryModel.activate(createdModel.id);
-      await this.hotReloadAiBackend(fileName);
       createdModel.status = 'ACTIVE';
     }
 
