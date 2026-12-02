@@ -734,4 +734,45 @@ describe('Post-action recovery verification window & pre-action sample filtering
       true
     );
   });
+
+  test('RecoveryVerificationService ignores isolated <3000ms latency blip when idle (<5 req/s, CPU <30%, 0 5xx) while failing active-load >=350ms', () => {
+    const idleDrainBlip = RecoveryVerificationService.evaluateSampleHealth({
+      cpu: 9.98,
+      ram: 43.5,
+      disk: 12.9,
+      latency: 1272,
+      request_rate: 0.8,
+      http_5xx_rate: 0,
+      pod_restart_count: 0,
+      is_healthy: true,
+      http_health_check: true,
+    });
+    assert.strictEqual(idleDrainBlip.healthy, true);
+
+    const idleHardHang = RecoveryVerificationService.evaluateSampleHealth({
+      cpu: 10,
+      ram: 43,
+      disk: 12,
+      latency: 3200,
+      request_rate: 0.8,
+      http_5xx_rate: 0,
+      pod_restart_count: 0,
+      is_healthy: true,
+      http_health_check: true,
+    });
+    assert.strictEqual(idleHardHang.healthy, false);
+
+    const activeLoadLatency = RecoveryVerificationService.evaluateSampleHealth({
+      cpu: 28,
+      ram: 43,
+      disk: 12,
+      latency: 450,
+      request_rate: 12,
+      http_5xx_rate: 0,
+      pod_restart_count: 0,
+      is_healthy: true,
+      http_health_check: true,
+    });
+    assert.strictEqual(activeLoadLatency.healthy, false);
+  });
 });

@@ -299,8 +299,18 @@ export class RecoveryVerificationService {
     if (ram > this.RAM_CRITICAL_PCT && !isBenignDbRam) violations.push(`RAM cạn kiệt (${ram}%)`);
     if (disk > this.DISK_CRITICAL_PCT) violations.push(`Ổ đĩa đầy (${disk}%)`);
 
+    const isIdleMicroTrafficSample =
+      reqRate < 5.0 &&
+      cpu < 30.0 &&
+      err5xx === 0 &&
+      restartDelta === 0 &&
+      sample.http_health_check !== false &&
+      sample.is_healthy !== false;
+
     if (latency >= this.LATENCY_HARD_THRESHOLD_MS) {
-      violations.push(`Độ trễ quá cao (${Math.round(latency)}ms)`);
+      if (!isIdleMicroTrafficSample || latency >= 3000) {
+        violations.push(`Độ trễ quá cao (${Math.round(latency)}ms)`);
+      }
     } else if (latency > this.LATENCY_CONGESTION_THRESHOLD_MS && cpu > this.LATENCY_CONGESTION_CPU_PCT) {
       violations.push(`Nghẽn độ trễ + CPU (Latency ${Math.round(latency)}ms, CPU ${cpu}%)`);
     }

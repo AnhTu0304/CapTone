@@ -975,10 +975,10 @@ export const OverviewPage = () => {
     const isBeforeOrAtResolved =
       resolvedTimeMs > 0 && predTimeMs > 0 && predTimeMs <= resolvedTimeMs;
     const isOrphanedOldAlert =
-      predTimeMs === 0 ||
-      (found.status === 'RISK_DETECTED' && Date.now() - predTimeMs > 180000);
-    const isStaleFromResolvedIncident =
-      !hasOpenIncidents && (isBeforeOrAtResolved || isOrphanedOldAlert);
+      !hasOpenIncidents &&
+      (predTimeMs === 0 ||
+        (found.status === 'RISK_DETECTED' && Date.now() - predTimeMs > 180000));
+    const isStaleFromResolvedIncident = isBeforeOrAtResolved || isOrphanedOldAlert;
 
     if (isStaleFromResolvedIncident) {
       return {

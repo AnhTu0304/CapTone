@@ -709,13 +709,14 @@ export const AIPipelineFlowCanvas = ({
       const rawAiConf = prediction?.risk_outputs?.[action.riskKey]?.confidence;
       let probValue = 0;
 
-      if (rawAiConf !== undefined && rawAiConf !== null && parseFloat(rawAiConf) > 0) {
-        probValue = parseFloat(rawAiConf);
-      } else if (isActiveScaleDownFallback) {
+      if (isActiveScaleDownFallback) {
         probValue = Math.max(
+          parseFloat(rawAiConf || 0),
           parseFloat(prediction?.confidence_score || 0),
           parseFloat(latestIncident?.rca_confidence || 0.88)
         );
+      } else if (rawAiConf !== undefined && rawAiConf !== null && parseFloat(rawAiConf) > 0) {
+        probValue = parseFloat(rawAiConf);
       } else if (isDetected) {
         probValue = parseFloat(prediction?.confidence_score) || 0.85;
       } else if (!isPredictionHealthy && prediction?.risk_score) {
