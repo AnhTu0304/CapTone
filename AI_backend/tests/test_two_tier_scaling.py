@@ -613,3 +613,193 @@ def test_recommendation_agent_burst_scales_plus_two_on_strong_cpu_rps_without_hi
     assert rec_extreme_rps.action == "SCALE_REPLICAS"
     assert rec_extreme_rps.action_parameters.target_replicas == 4
     assert "tăng nhanh +2 bản sao" in rec_extreme_rps.reason
+
+
+def test_overload_probe_restart_prioritizes_scale_up_while_low_load_crash_restarts(monkeypatch):
+    """Overload-induced probe timeout / single exitCode=1 scales up first; true crash under low load restarts pod."""
+    from app.agents.historical_incident_agent import HistoricalContext
+    from app.agents.kubernetes_agent import KubernetesEventAgent
+    from app.agents.log_agent import LogAnalysisAgent
+    from app.agents.metrics_agent import MetricsAnalysisAgent
+    from app.agents.rca_agent import RootCauseAnalysisAgent
+    from app.schemas.kubernetes import TerminationDetails
+    from app.schemas.metrics import MetricPoint
+    from app.schemas.rca import RCARequest
+
+    monkeypatch.setenv("TRAFFIC_OVERLOAD_REQ_RATE", "40.0")
+    metrics_agent = MetricsAnalysisAgent()
+    log_agent = LogAnalysisAgent()
+    kube_agent = KubernetesEventAgent()
+    rca_agent = RootCauseAnalysisAgent()
+    rec_agent = RecommendationAgent()
+
+    # 1) High traffic + latency overload causing 1 kubelet Liveness probe timeout / exitCode 1 on 2 pods -> SCALE_REPLICAS
+    overload_k8s = KubernetesData(
+        namespace="test-lab",
+        workload_name="ecommerce-store-app",
+        workload_type="Deployment",
+        desired_replicas=2,
+        available_replicas=2,
+        pod_status="Running",
+        restart_count=1,
+        events=[
+            "Liveness probe failed: Get http://10.244.0.110:8080/health: context deadline exceeded",
+            "Readiness probe failed: Get http://10.244.0.110:8080/readiness: context deadline exceeded",
+        ],
+        all_pods=[
+            PodInfo(
+                pod_name="eco-1",
+                status="Running",
+                ready=True,
+                cpu_usage_pct=52.0,
+                latency_ms=2500.0,
+                request_rate=31.0,
+                restart_count=1,
+                termination=TerminationDetails(last_exit_code=1, reason="Error"),
+            ),
+            PodInfo(
+                pod_name="eco-2",
+                status="Running",
+                ready=True,
+                cpu_usage_pct=46.0,
+                latency_ms=2400.0,
+                request_rate=31.0,
+                restart_count=0,
+            ),
+        ],
+        nodes=[
+            NodeInfo(node_name="minikube-m02", status="Ready", conditions=NodeConditions(Ready=True), free_memory_bytes=6 * 1024 * 1024 * 1024),
+        ],
+    )
+    overload_metrics = MetricPoint(
+        cpu=49.0, ram=64.0, disk=12.0, latency=2500.0, request_rate=62.0, http_5xx_rate=0.0, pod_restart_count=1, replica_count=2
+    )
+    overload_payload = RCARequest(
+        service_id="ecommerce-store-app",
+        metrics=overload_metrics,
+        kubernetes=overload_k8s,
+        logs=[],
+    )
+    m_res = metrics_agent.analyze(overload_metrics)
+    l_res = log_agent.analyze([])
+    k_res = kube_agent.analyze(overload_k8s)
+    conclusion = rca_agent.analyze(
+        metrics=m_res,
+        logs=l_res,
+        kubernetes=k_res,
+        prediction=None,
+        historical=HistoricalContext(),
+        kubernetes_raw=overload_k8s,
+        payload=overload_payload,
+    )
+    assert conclusion.cause_code in {"cpu_saturation", "traffic_overload", "service_degradation"}
+    rec_scale = rec_agent.recommend(
+        conclusion=conclusion,
+        kubernetes=overload_k8s,
+        historical=HistoricalContext(),
+        metrics=overload_metrics,
+    )
+    assert rec_scale.action == "SCALE_REPLICAS"
+    assert rec_scale.action_parameters.target_replicas >= 3
+
+    # 2) True pod instability (exitCode=1 + probe failure at normal/low load) -> still RESTART_POD
+    crash_metrics = MetricPoint(
+        cpu=12.0, ram=42.0, disk=12.0, latency=35.0, request_rate=8.0, http_5xx_rate=0.0, pod_restart_count=1, replica_count=2
+    )
+    crash_k8s = overload_k8s.model_copy(
+        update={
+            "all_pods": [
+                PodInfo(
+                    pod_name="eco-1",
+                    status="Running",
+                    ready=True,
+                    cpu_usage_pct=12.0,
+                    latency_ms=35.0,
+                    request_rate=4.0,
+                    restart_count=1,
+                    termination=TerminationDetails(last_exit_code=1, reason="Error"),
+                ),
+                PodInfo(pod_name="eco-2", status="Running", ready=True, cpu_usage_pct=12.0, latency_ms=30.0, request_rate=4.0),
+            ]
+        }
+    )
+    crash_payload = RCARequest(service_id="ecommerce-store-app", metrics=crash_metrics, kubernetes=crash_k8s, logs=[])
+    crash_conclusion = rca_agent.analyze(
+        metrics=metrics_agent.analyze(crash_metrics),
+        logs=log_agent.analyze([]),
+        kubernetes=kube_agent.analyze(crash_k8s),
+        prediction=None,
+        historical=HistoricalContext(),
+        kubernetes_raw=crash_k8s,
+        payload=crash_payload,
+    )
+    assert crash_conclusion.cause_code == "unstable_pod"
+    rec_restart = rec_agent.recommend(
+        conclusion=crash_conclusion,
+        kubernetes=crash_k8s,
+        historical=HistoricalContext(),
+        metrics=crash_metrics,
+    )
+    assert rec_restart.action == "RESTART_POD"
+
+
+def test_staircase_scale_out_burst_plus_two_allows_cumulative_probe_restart():
+    """Re-RCA after 1 failed SCALE_REPLICAS (->3) continues staircase scale 3->5 (+2) even if pod has cumulative restart_count=1."""
+    from app.agents.historical_incident_agent import HistoricalContext
+    from app.schemas.metrics import MetricPoint
+    from app.schemas.rca import ActionHistoryContext, ActionHistoryItem
+
+    agent = RecommendationAgent()
+    k8s_3pods_restart1 = KubernetesData(
+        namespace="test-lab",
+        workload_name="ecommerce-store-app",
+        workload_type="Deployment",
+        desired_replicas=3,
+        available_replicas=3,
+        pod_status="Running",
+        restart_count=1,
+        all_pods=[
+            PodInfo(pod_name="eco-1", status="Running", ready=True, cpu_usage_pct=58.9, latency_ms=1211.4, request_rate=19.8, restart_count=1),
+            PodInfo(pod_name="eco-2", status="Running", ready=True, cpu_usage_pct=82.5, latency_ms=209.0, request_rate=31.4, restart_count=0),
+            PodInfo(pod_name="eco-3", status="Running", ready=True, cpu_usage_pct=42.5, latency_ms=424.0, request_rate=10.6, restart_count=0),
+        ],
+        nodes=[
+            NodeInfo(node_name="minikube-m02", status="Ready", conditions=NodeConditions(Ready=True), free_memory_bytes=6 * 1024 * 1024 * 1024),
+        ],
+    )
+    hist_one_scale = ActionHistoryContext(
+        consecutive_failures=1,
+        circuit_breaker_tripped=False,
+        blocked_actions=[],
+        history=[ActionHistoryItem(action="SCALE_REPLICAS", result="FAILED", failure_reason="Hậu kiểm thất bại: Độ trễ quá cao (2799ms)")],
+    )
+    rca_cpu = RCAConclusion(
+        result=RootCauseResult(cause="CPU resource saturation", confidence=0.85, severity="HIGH", evidence_status="PROBABLE"),
+        evidence=["Mức sử dụng CPU bão hòa (82.5%)", "Độ trễ xử lý dịch vụ tăng vọt (1211.4ms > 250ms)"],
+        cause_code="cpu_saturation",
+        explanation="CPU & latency still high after 2->3 scale",
+    )
+    rec = agent.recommend(
+        conclusion=rca_cpu,
+        kubernetes=k8s_3pods_restart1,
+        historical=HistoricalContext(),
+        previous_action="SCALE_REPLICAS",
+        previous_action_result="FAILED",
+        action_history=hist_one_scale,
+        metrics=MetricPoint(cpu=82.5, ram=42.5, disk=12.0, latency=1211.4, request_rate=61.8, http_5xx_rate=0.0, pod_restart_count=0, replica_count=3),
+    )
+    assert rec.action == "SCALE_REPLICAS"
+    assert rec.action_parameters.target_replicas == 5
+
+    # Real CrashLoopBackOff still escalates to RESTART_POD rather than continuing staircase scale
+    k8s_crashloop = k8s_3pods_restart1.model_copy(update={"pod_status": "CrashLoopBackOff"})
+    rec_crash = agent.recommend(
+        conclusion=rca_cpu,
+        kubernetes=k8s_crashloop,
+        historical=HistoricalContext(),
+        previous_action="SCALE_REPLICAS",
+        previous_action_result="FAILED",
+        action_history=hist_one_scale,
+        metrics=MetricPoint(cpu=82.5, ram=42.5, disk=12.0, latency=1211.4, request_rate=61.8, http_5xx_rate=0.0, pod_restart_count=1, replica_count=3),
+    )
+    assert rec_crash.action == "RESTART_POD"

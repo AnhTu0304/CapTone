@@ -624,6 +624,14 @@ class RecommendationAgent:
             has_staircase_history = bool(
                 action_history and (action_history.history or action_history.blocked_actions)
             )
+            has_crashloop_pod = (
+                getattr(kubernetes, "pod_status", None) in {"CrashLoopBackOff", "Error", "OOMKilled"}
+                or any(
+                    str(getattr(p, "status", "Running") or "Running").strip().lower()
+                    in {"crashloopbackoff", "error", "oomkilled", "failed"}
+                    for p in (getattr(kubernetes, "all_pods", None) or [])
+                )
+            )
             is_clean_staircase_load = (
                 action == "SCALE_REPLICAS"
                 and not has_direct_scale_err
@@ -631,7 +639,8 @@ class RecommendationAgent:
                 and target_replicas is not None
                 and target_replicas > effective_current_rep
                 and cause in {"traffic_overload", "cpu_saturation", "insufficient_replicas", "service_degradation"}
-                and (kubernetes.restart_count == 0)
+                and (kubernetes.restart_count < 3)
+                and not has_crashloop_pod
                 and (not kubernetes.pod_status or kubernetes.pod_status == "Running")
                 and (metrics is None or metrics.http_5xx_rate < 5.0)
                 and has_staircase_history

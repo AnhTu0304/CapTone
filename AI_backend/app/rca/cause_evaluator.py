@@ -634,12 +634,31 @@ class CauseEvaluator:
             and ("503" in str(e.description or "") or "statuscode:" in str(e.description or "").lower())
             for e in valid_evs
         )
+        traffic_req_threshold = float(os.getenv("TRAFFIC_OVERLOAD_REQ_RATE", "900.0"))
+        overload_cpu = float(getattr(getattr(payload, "metrics", None), "cpu", 0.0) or 0.0) if payload else 0.0
+        overload_lat = float(getattr(getattr(payload, "metrics", None), "latency", 0.0) or 0.0) if payload else 0.0
+        overload_rps = float(getattr(getattr(payload, "metrics", None), "request_rate", 0.0) or 0.0) if payload else 0.0
+        overload_5xx = float(getattr(getattr(payload, "metrics", None), "http_5xx_rate", 0.0) or 0.0) if payload else 0.0
+        overload_rep = (
+            getattr(kubernetes_raw, "desired_replicas", None)
+            or (getattr(getattr(kubernetes_raw, "deployment", None), "desired_replicas", None) if kubernetes_raw else None)
+            or (getattr(getattr(payload, "metrics", None), "replica_count", None) if payload else None)
+            or len(getattr(kubernetes_raw, "all_pods", None) or [])
+            or 1
+        )
+        has_active_load_pressure = (
+            overload_rps >= traffic_req_threshold
+            or (overload_cpu >= 38.0 and overload_lat >= 250.0)
+            or overload_lat >= 450.0
+        )
+
         probe_healthy_fallback = bool(
             has_healthy_probe_target
             and probe_restart_cnt == 0
             and not has_probe_conn_refused
             and not has_insufficient_replicas_ev
             and not has_http_readiness_503
+            and not has_active_load_pressure
         )
         if (
             ((has_probe_failed and (has_tight_probe_cfg or probe_healthy_fallback)) or has_slow_tight_probe)
@@ -692,7 +711,15 @@ class CauseEvaluator:
             or (has_probe_failed and restart_count >= 1)
             or has_crash_termination
         )
-        if has_structural_instability:
+        is_overload_induced_probe_restart = bool(
+            not has_crashloop
+            and not has_crash_log
+            and restart_count < 3
+            and overload_5xx < 5.0
+            and int(overload_rep) < 5
+            and has_active_load_pressure
+        )
+        if has_structural_instability and not is_overload_induced_probe_restart:
             for_items = [
                 e.description for e in valid_evs
                 if e.evidence_type in {
@@ -860,7 +887,6 @@ class CauseEvaluator:
         # ----------------------------------------------------
         # 6. EVALUATE: TRAFFIC_OVERLOAD
         # ----------------------------------------------------
-        traffic_req_threshold = float(os.getenv("TRAFFIC_OVERLOAD_REQ_RATE", "900.0"))
         is_latency_dominated = bool(
             payload
             and payload.metrics

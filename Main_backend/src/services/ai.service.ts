@@ -989,10 +989,16 @@ export class AiService {
             }
           }
 
+          const k8sPodStatus = String((input as any).kubernetes?.pod_status || '').toLowerCase();
+          const hasActiveCrashStatus =
+            k8sPodStatus.includes('crashloop') ||
+            k8sPodStatus === 'error' ||
+            k8sPodStatus === 'oomkilled';
           const hasActiveLoadSignal =
             (reqRateMetric >= 30 || cpuMetric >= 35) &&
             err5xxMetric < 5 &&
-            restartMetric === 0;
+            restartMetric < 3 &&
+            !hasActiveCrashStatus;
           const canContinueStaircaseScaleOut =
             !hasDirectScaleExecError &&
             recentScaleOutFailures < 3 &&
