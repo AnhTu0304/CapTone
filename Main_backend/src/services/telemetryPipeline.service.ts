@@ -1042,7 +1042,10 @@ export class TelemetryPipelineService {
                )
              )
              OR h.execution_status::text = 'RUNNING'
-             OR (h.execution_status::text IN ('COMPLETED', 'SUCCEEDED') AND h.completed_at >= NOW() - interval '35 seconds')
+             OR (
+               h.execution_status::text IN ('COMPLETED', 'SUCCEEDED')
+               AND COALESCE(NULLIF(h.result->>'agent_completed_at', '')::timestamptz, h.completed_at, h.created_at) >= NOW() - interval '35 seconds'
+             )
              OR (
                h.action_type_id = $2
                AND NOT (
@@ -1053,10 +1056,7 @@ export class TelemetryPipelineService {
                  )
                  AND COALESCE(NULLIF(h.result->>'agent_completed_at', '')::timestamptz, h.started_at, h.created_at) < NOW() - interval '45 seconds'
                )
-               AND GREATEST(
-                 COALESCE(NULLIF(h.result->>'agent_completed_at', '')::timestamptz, h.completed_at, h.created_at),
-                 COALESCE(h.completed_at, NULLIF(h.result->>'agent_completed_at', '')::timestamptz, h.created_at)
-               ) >= NOW() - ($3 || ' seconds')::interval
+               AND COALESCE(NULLIF(h.result->>'agent_completed_at', '')::timestamptz, h.completed_at, h.started_at, h.created_at) >= NOW() - ($3 || ' seconds')::interval
              )
            )
          ORDER BY h.created_at DESC 
@@ -1072,13 +1072,8 @@ export class TelemetryPipelineService {
         } else if (act.execution_status === 'RUNNING') {
           console.log(`⏳ [PolicyEngine] '${canonicalTargetName}' đang trong quá trình thực thi ${policy.action_name} (ID: ${act.id}). Bỏ qua.`);
         } else if (act.execution_status === 'COMPLETED' || act.execution_status === 'SUCCEEDED') {
-          console.log(`⏳ [PolicyEngine] '${canonicalTargetName}' vừa thực hiện ${policy.action_name} trên K8s và đang trong cửa sổ Cooldown / Hậu kiểm (${cooldownSec}s, hoàn tất lúc: ${act.completed_at}). Chờ xác minh 12 điểm viễn trắc tiếp theo.`);
-          if (rca.recommendation_id) {
-            await pool.query(
-              `UPDATE ai_recommendations SET status = 'APPLIED' WHERE id = $1;`,
-              [rca.recommendation_id]
-            );
-          }
+          const k8sDoneAt = act.result?.agent_completed_at || act.completed_at;
+          console.log(`⏳ [PolicyEngine] '${canonicalTargetName}' vừa thực hiện ${policy.action_name} trên K8s (lúc ${k8sDoneAt}) và đang trong cửa sổ Cooldown (${cooldownSec}s). Tạm giữ đề xuất chờ hết cooldown.`);
         } else {
           const latestActError =
             act.error_message ||

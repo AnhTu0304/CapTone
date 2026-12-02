@@ -435,7 +435,7 @@ describe('Post-action recovery verification window & pre-action sample filtering
     );
   });
 
-  test('evaluatePolicyAndTriggerAutonomousHealing checks GREATEST(agent_completed_at, completed_at) for post-verification cooldown', async () => {
+  test('evaluatePolicyAndTriggerAutonomousHealing measures cooldown from agent_completed_at without double-counting verification time', async () => {
     const executedSql: string[] = [];
 
     mock.method(WorkloadModel, 'resolveK8sTarget', async (svc: string) => ({
@@ -471,7 +471,7 @@ describe('Post-action recovery verification window & pre-action sample filtering
             rowCount: 1,
           } as any;
         }
-        if (sql.includes('FROM healing_actions h') && sql.includes('GREATEST')) {
+        if (sql.includes('FROM healing_actions h') && sql.includes('agent_completed_at')) {
           return {
             rows: [{ id: 'recent-verified-scale', execution_status: 'COMPLETED', completed_at: new Date().toISOString() }],
             rowCount: 1,
@@ -495,10 +495,15 @@ describe('Post-action recovery verification window & pre-action sample filtering
 
     const cooldownSql = executedSql.find((q) => q.includes('FROM healing_actions h') && q.includes('JOIN environments e'));
     assert.ok(cooldownSql, 'Expected policy cooldown SQL query');
-    assert.match(cooldownSql!, /GREATEST\(/i);
+    assert.match(cooldownSql!, /agent_completed_at/i);
+    assert.doesNotMatch(cooldownSql!, /GREATEST\(/i);
     assert.ok(
       !executedSql.some((q) => q.includes('INSERT INTO healing_actions')),
-      'Must respect cooldown after verification completes instead of spawning back-to-back scale-up'
+      'Must still block while within agent_completed_at cooldown instead of spawning back-to-back scale-up'
+    );
+    assert.ok(
+      !executedSql.some((q) => q.includes("SET status = 'APPLIED'")),
+      'Must not falsely mark recommendation APPLIED when blocked by cooldown'
     );
   });
 
