@@ -801,4 +801,66 @@ describe('Diagram 2 Branched Pipeline Architecture (Full 01->03 + 4 Agents -> 16
     expect(autoCard.textContent).toMatch(/Sẵn sàng/i);
     expect(autoCard.textContent).not.toMatch(/Đang thực thi/i);
   });
+
+  test('does not trigger R2 for healthy 45 r/s (48% CPU, 74ms) and preserves HEALTHY GRU risk_outputs percentages', () => {
+    const mockNormalPrediction = {
+      id: 'live-norm-test-1',
+      status: 'HEALTHY',
+      prediction_type: 'NORMAL',
+      risk_score: 0,
+      risk_outputs: {
+        CPU_OVERLOAD: { confidence: 0.28 },
+        HIGH_LATENCY: { confidence: 0.44 },
+        OOM: { confidence: 0.05 },
+        DISK_FULL: { confidence: 0.01 },
+        HTTP_5XX_SPIKE: { confidence: 0.02 },
+        TRAFFIC_OVERLOAD: { confidence: 0.31 },
+        SCALE_DOWN_CANDIDATE: { confidence: 0.04 },
+      },
+    };
+    const buildSummaries = ({ cpu, latency, requestRate }) => [
+      { key: 'cpu', latest: String(cpu), avg: String(cpu), max: String(cpu) },
+      { key: 'ram', latest: '34.6', avg: '34.6', max: '34.6' },
+      { key: 'disk', latest: '12.6', avg: '12.6', max: '12.6' },
+      { key: 'latency', latest: String(latency), avg: String(latency), max: String(latency) },
+      { key: 'request_rate', latest: String(requestRate), avg: String(requestRate), max: String(requestRate) },
+      { key: 'http_5xx_rate', latest: '0.0', avg: '0.0', max: '0.0' },
+      { key: 'pod_restart_count', latest: '0', avg: '0', max: '0' },
+      { key: 'replica_count', latest: '2', avg: '2', max: '2' },
+    ];
+
+    const { rerender } = render(
+      <AIPipelineFlowCanvas
+        selectedService="ecommerce-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={2}
+        prediction={mockNormalPrediction}
+        seriesSummaries={buildSummaries({ cpu: 48, latency: 74, requestRate: 45 })}
+      />
+    );
+    expect(screen.getByText(/0\/6 Luật Vi Phạm \(An toàn\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/0\.4400 \(HEALTHY\)/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('d2-toggle-all-btn'));
+    expect(screen.getByText('44%')).toBeInTheDocument();
+    expect(screen.getByText('28%')).toBeInTheDocument();
+    expect(screen.getByText('31%')).toBeInTheDocument();
+
+    // Once 45 r/s causes latency > 200ms (220ms), R2 fires cleanly even with CPU at 30%
+    rerender(
+      <AIPipelineFlowCanvas
+        selectedService="ecommerce-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={2}
+        prediction={mockNormalPrediction}
+        seriesSummaries={buildSummaries({ cpu: 30, latency: 220, requestRate: 45 })}
+      />
+    );
+    expect(screen.getByText(/1\/6 Luật Vi Phạm/i)).toBeInTheDocument();
+  });
 });

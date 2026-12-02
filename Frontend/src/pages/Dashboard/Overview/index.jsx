@@ -972,9 +972,13 @@ export const OverviewPage = () => {
       ? new Date(latestResolved.resolved_at).getTime()
       : 0;
 
+    const isBeforeOrAtResolved =
+      resolvedTimeMs > 0 && predTimeMs > 0 && predTimeMs <= resolvedTimeMs;
+    const isOrphanedOldAlert =
+      predTimeMs === 0 ||
+      (found.status === 'RISK_DETECTED' && Date.now() - predTimeMs > 180000);
     const isStaleFromResolvedIncident =
-      !hasOpenIncidents &&
-      (resolvedTimeMs > 0 || (predTimeMs > 0 && Date.now() - predTimeMs > 60000) || predTimeMs === 0);
+      !hasOpenIncidents && (isBeforeOrAtResolved || isOrphanedOldAlert);
 
     if (isStaleFromResolvedIncident) {
       return {

@@ -705,4 +705,33 @@ describe('Post-action recovery verification window & pre-action sample filtering
       'Must never Fast-Trigger on control-plane infrastructure workloads'
     );
   });
+
+  test('Rule 2 (Traffic Surge) ignores healthy 45 req/s (74ms/48% CPU) and triggers at >= 60 req/s or > 40 req/s with strain', () => {
+    assert.strictEqual(
+      TelemetryPipelineService.hasConsecutiveUrgentAnomalies('ecommerce-store-app', [
+        { cpu: 48, ram: 35, disk: 12, latency: 74, request_rate: 45, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 47, ram: 35, disk: 12, latency: 78, request_rate: 46, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 48, ram: 35, disk: 12, latency: 74, request_rate: 45, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      ]),
+      false
+    );
+
+    assert.strictEqual(
+      TelemetryPipelineService.hasConsecutiveUrgentAnomalies('ecommerce-store-app', [
+        { cpu: 30, ram: 35, disk: 12, latency: 220, request_rate: 45, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 30, ram: 35, disk: 12, latency: 240, request_rate: 46, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 30, ram: 35, disk: 12, latency: 230, request_rate: 45, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      ]),
+      true
+    );
+
+    assert.strictEqual(
+      TelemetryPipelineService.hasConsecutiveUrgentAnomalies('ecommerce-store-app', [
+        { cpu: 30, ram: 35, disk: 12, latency: 74, request_rate: 62, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 30, ram: 35, disk: 12, latency: 76, request_rate: 65, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 30, ram: 35, disk: 12, latency: 74, request_rate: 60, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      ]),
+      true
+    );
+  });
 });

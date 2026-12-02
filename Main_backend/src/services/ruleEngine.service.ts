@@ -89,11 +89,16 @@ export class RuleEngineService {
       anomalies.push('CPU_LATENCY_SATURATION');
     }
 
-    // Rule 2: High Request Rate with low replicas (Proactive scaling above 40 RPS)
-    const trafficThresh = 40.0;
-    if (metrics.request_rate > trafficThresh && metrics.replica_count <= th.trafficMaxReplicas) {
+    // Rule 2: High Request Rate with low replicas (>= 60 RPS proactive, or > 40 RPS when Latency/CPU strained)
+    const trafficBurstThresh = 60.0;
+    const trafficStrainedThresh = 40.0;
+    const isTrafficBurst = metrics.request_rate >= trafficBurstThresh;
+    const isTrafficWithStrain =
+      metrics.request_rate > trafficStrainedThresh &&
+      (metrics.latency > 200.0 || metrics.cpu > 65.0);
+    if ((isTrafficBurst || isTrafficWithStrain) && metrics.replica_count <= th.trafficMaxReplicas) {
       triggeredRules.push(
-        `Rule 2 [Traffic Surge]: request_rate (${metrics.request_rate.toFixed(1)} req/s > ${trafficThresh}) with replica count ${metrics.replica_count}`
+        `Rule 2 [Traffic Surge]: request_rate (${metrics.request_rate.toFixed(1)} req/s) with latency ${metrics.latency.toFixed(1)}ms, cpu ${metrics.cpu.toFixed(1)}%, replica count ${metrics.replica_count}`
       );
       anomalies.push('TRAFFIC_SURGE');
     }

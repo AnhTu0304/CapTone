@@ -693,7 +693,7 @@ export const AIPipelineFlowCanvas = ({
         action.riskKey === 'SCALE_DOWN_CANDIDATE' &&
         isScaleDownIncidentActive;
 
-      if ((isPredictionHealthy || !isAgentConnected) && !isActiveScaleDownFallback) {
+      if ((!isAgentConnected || (!prediction && !isActiveScaleDownFallback))) {
         const effectiveThreshold = action.threshold;
         map[action.riskKey] = {
           prob: 0,
@@ -718,7 +718,7 @@ export const AIPipelineFlowCanvas = ({
         );
       } else if (isDetected) {
         probValue = parseFloat(prediction?.confidence_score) || 0.85;
-      } else if (prediction?.risk_score) {
+      } else if (!isPredictionHealthy && prediction?.risk_score) {
         const baseScore = parseFloat(prediction.risk_score) || 0;
         probValue = Math.min(baseScore * 10, action.threshold * 0.4);
       }
@@ -740,7 +740,7 @@ export const AIPipelineFlowCanvas = ({
       }
       const isExceeded =
         isAgentConnected &&
-        (Boolean(prediction) || isActiveScaleDownFallback) &&
+        (!isPredictionHealthy || isActiveScaleDownFallback) &&
         probValue >= effectiveThreshold &&
         !isOomSuppressed &&
         !isScaleDownSuppressed;
@@ -1191,11 +1191,17 @@ export const AIPipelineFlowCanvas = ({
     prediction?.prediction_type === 'NORMAL' ||
     prediction?.primary_risk === 'NORMAL';
 
+  const maxHeadProb = useMemo(
+    () => Math.max(...Object.values(riskProbabilities).map((r) => Number(r?.prob || 0)), 0),
+    [riskProbabilities]
+  );
+
   const rawRiskScore =
-    isAgentConnected && (!isPredictionHealthy || isScaleDownOptimization)
+    isAgentConnected && (Boolean(prediction) || isScaleDownOptimization)
       ? Math.max(
           !isPredictionHealthy ? parseFloat(prediction?.risk_score || 0) : 0,
-          isScaleDownOptimization ? (riskProbabilities?.SCALE_DOWN_CANDIDATE?.prob || 0) : 0
+          isScaleDownOptimization ? (riskProbabilities?.SCALE_DOWN_CANDIDATE?.prob || 0) : 0,
+          maxHeadProb
         )
       : 0;
   const hasAnyTriggeredRisk = isAgentConnected && !isPredictionHealthy && triggeredRisksList.length > 0;
@@ -1247,7 +1253,10 @@ export const AIPipelineFlowCanvas = ({
       name: t('pipeline.rules.R2Name'),
       cond: t('pipeline.rules.R2Cond'),
       value: `${liveReqVal.toFixed(0)} r/s • ${isAgentConnected ? podCount : 0}p`,
-      triggered: isAgentConnected && liveReqVal > 40 && Number(podCount) <= 4,
+      triggered:
+        isAgentConnected &&
+        Number(podCount) <= 4 &&
+        (liveReqVal >= 60 || (liveReqVal > 40 && (liveLatVal > 200 || liveCpuVal > 65))),
     },
     {
       id: 'R3',
