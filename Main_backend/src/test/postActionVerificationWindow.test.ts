@@ -625,4 +625,84 @@ describe('Post-action recovery verification window & pre-action sample filtering
     assert.strictEqual(finalizedCalls[0].verification.details.sample_count, 5);
     assert.ok(executedSql.some((q) => q.includes("SET status = 'RESOLVED'")), 'Clean sliding verification should resolve open incident');
   });
+
+  test('hasConsecutiveUrgentAnomalies requires 3 consecutive spikes and exempts benign MongoDB cache RAM', () => {
+    // 2 spikes -> false (anti-noise)
+    assert.strictEqual(
+      TelemetryPipelineService.hasConsecutiveUrgentAnomalies('ecommerce-store-app', [
+        { cpu: 20, ram: 40, disk: 10, latency: 50, request_rate: 10, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 85, ram: 40, disk: 10, latency: 320, request_rate: 95, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 88, ram: 40, disk: 10, latency: 350, request_rate: 110, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      ]),
+      false
+    );
+
+    // Dip at 2nd point then 2 spikes -> false (not 3 consecutive)
+    assert.strictEqual(
+      TelemetryPipelineService.hasConsecutiveUrgentAnomalies('ecommerce-store-app', [
+        { cpu: 85, ram: 40, disk: 10, latency: 320, request_rate: 95, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 18, ram: 40, disk: 10, latency: 40, request_rate: 12, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 86, ram: 40, disk: 10, latency: 330, request_rate: 105, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 89, ram: 40, disk: 10, latency: 360, request_rate: 120, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      ]),
+      false
+    );
+
+    // 3 consecutive urgent anomalies -> true
+    assert.strictEqual(
+      TelemetryPipelineService.hasConsecutiveUrgentAnomalies('ecommerce-store-app', [
+        { cpu: 18, ram: 40, disk: 10, latency: 40, request_rate: 12, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 45, ram: 42, disk: 10, latency: 290, request_rate: 85, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 62, ram: 44, disk: 10, latency: 410, request_rate: 120, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 78, ram: 46, disk: 10, latency: 520, request_rate: 145, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      ]),
+      true
+    );
+
+    // Benign MongoDB high cache RAM (96%) without restarts -> false
+    assert.strictEqual(
+      TelemetryPipelineService.hasConsecutiveUrgentAnomalies('mongodb', [
+        { cpu: 12, ram: 96, disk: 20, latency: 15, request_rate: 8, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 14, ram: 96, disk: 20, latency: 18, request_rate: 9, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 13, ram: 96, disk: 20, latency: 16, request_rate: 8, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      ]),
+      false
+    );
+  });
+
+  test('canFastTriggerService blocks when a healing action is RUNNING and allows when clear', async () => {
+    let hasRunning = true;
+    mock.method(WorkloadModel, 'resolveK8sTarget', async (svc: string) => ({
+      targetName: svc,
+      workloadId: '46cc7435-0e81-41d5-866e-8d14b35581b5',
+      namespace: 'test-lab',
+      workloadType: 'Deployment',
+    }));
+    mock.method(pool, 'query', async (sql: string) => {
+      if (typeof sql === 'string' && sql.includes("h.execution_status::text = 'RUNNING'")) {
+        return { rows: hasRunning ? [{ id: 'act-running-1' }] : [], rowCount: hasRunning ? 1 : 0 } as any;
+      }
+      return { rows: [], rowCount: 0 } as any;
+    });
+
+    const key = `${ORG_ID}:${CLUSTER_ID}:ecommerce-store-app`;
+    assert.strictEqual(
+      await TelemetryPipelineService.canFastTriggerService('ecommerce-store-app', key, CLUSTER_ID, ORG_ID, Date.now()),
+      false,
+      'Must block Fast-Trigger while an action is RUNNING / awaiting post-action verification'
+    );
+
+    hasRunning = false;
+    assert.strictEqual(
+      await TelemetryPipelineService.canFastTriggerService('ecommerce-store-app', key, CLUSTER_ID, ORG_ID, Date.now()),
+      true,
+      'Should allow Fast-Trigger when no action is RUNNING and cooldown/lock are clear'
+    );
+
+    assert.strictEqual(
+      await TelemetryPipelineService.canFastTriggerService('coredns', `${ORG_ID}:${CLUSTER_ID}:coredns`, CLUSTER_ID, ORG_ID, Date.now()),
+      false,
+      'Must never Fast-Trigger on control-plane infrastructure workloads'
+    );
+  });
 });

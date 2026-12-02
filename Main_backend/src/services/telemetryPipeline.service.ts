@@ -22,12 +22,16 @@ export class TelemetryPipelineService {
   private static isRunning = false;
   private static intervalHandle: NodeJS.Timeout | null = null;
   private static readonly STATE_TTL_MS = 30 * 60 * 1000;
-  private static readonly SLIDING_VERIFY_THROTTLE_MS = 10_000;
+  private static readonly SLIDING_VERIFY_THROTTLE_MS = 5_000;
+  private static readonly FAST_TRIGGER_CONSECUTIVE_POINTS = 3;
+  private static readonly FAST_TRIGGER_COOLDOWN_MS = 45_000;
   // Boundary tracking: only take time-buckets STRICTLY AFTER this timestamp
   private static lastEvaluatedBucketTimestamp: Record<string, Date | null> = {};
   private static urgentReasonByService: Record<string, string> = {};
   private static isProcessingService: Record<string, boolean> = {};
+  private static isEvaluatingAiByService: Record<string, boolean> = {};
   private static lastSlidingVerifyCheckMs: Record<string, number> = {};
+  private static lastFastTriggerAtMs: Record<string, number> = {};
 
   private static buildLockKey(serviceId: string, organizationId: string, clusterId: string): string {
     return `${organizationId.trim().toLowerCase()}:${clusterId.trim()}:${serviceId.trim()}`;
@@ -35,12 +39,14 @@ export class TelemetryPipelineService {
 
   private static pruneStalePipelineState(activeLockKeys: Set<string>, nowMs: number = Date.now()): void {
     for (const [key, ts] of Object.entries(this.lastEvaluatedBucketTimestamp)) {
-      if (!activeLockKeys.has(key) && !this.isProcessingService[key]) {
+      if (!activeLockKeys.has(key) && !this.isProcessingService[key] && !this.isEvaluatingAiByService[key]) {
         if (!ts || nowMs - ts.getTime() > this.STATE_TTL_MS) {
           delete this.lastEvaluatedBucketTimestamp[key];
           delete this.urgentReasonByService[key];
           delete this.isProcessingService[key];
+          delete this.isEvaluatingAiByService[key];
           delete this.lastSlidingVerifyCheckMs[key];
+          delete this.lastFastTriggerAtMs[key];
         }
       }
     }
@@ -256,7 +262,9 @@ export class TelemetryPipelineService {
         },
       });
 
-      // NẾU CHƯA ĐỦ 12 ĐIỂM MỚI: KIỂM TRA NHANH HẬU KIỂM TRƯỢT (SLIDING WINDOW) ĐỂ CHỐT TRONG ~35-50s THAY VÌ CHỜ SANG LÔ 60s THỨ HAI!
+      // NẾU CHƯA ĐỦ 12 ĐIỂM MỚI:
+      // 1) Kiểm tra hậu kiểm trượt (Sliding Window) mỗi 5s khi đang có action RUNNING chờ xác minh
+      // 2) Nếu có >= 3 điểm mới liên tiếp (~15s) đỏ Rule Engine khẩn và an toàn để cắt sớm -> Fast-Trigger RCA ngay!
       if (count < 12) {
         const nowMs = Date.now();
         if (
@@ -275,12 +283,52 @@ export class TelemetryPipelineService {
             console.warn(`[TelemetryPipeline] Sliding verification error on ${normalizedServiceId}:`, err?.message || err);
           });
         }
+
+        if (
+          count >= this.FAST_TRIGGER_CONSECUTIVE_POINTS &&
+          displayPoints.length >= 12 &&
+          this.hasConsecutiveUrgentAnomalies(normalizedServiceId, freshBatch.points, this.FAST_TRIGGER_CONSECUTIVE_POINTS)
+        ) {
+          const canFastTrigger = await this.canFastTriggerService(
+            normalizedServiceId,
+            lockKey,
+            batchClusterId,
+            batchOrgId,
+            nowMs
+          );
+          if (canFastTrigger) {
+            this.lastEvaluatedBucketTimestamp[lockKey] = freshBatch.latestTimeBucket || new Date();
+            this.lastFastTriggerAtMs[lockKey] = nowMs;
+            delete this.urgentReasonByService[lockKey];
+
+            const sliding12Snapshot = displayPoints.slice(-12);
+            const displayPointsSnapshot = [...displayPoints];
+            console.log(
+              `⚡ [TelemetryPipeline] FAST-TRIGGER '${normalizedServiceId}' (${count}/12 điểm mới, ${this.FAST_TRIGGER_CONSECUTIVE_POINTS} mẫu đỏ liên tiếp): Kích hoạt ngay GRU + RCA trên 12 điểm trượt gần nhất!`
+            );
+            this.launchAsyncAiEvaluation({
+              serviceId: normalizedServiceId,
+              clusterId: batchClusterId,
+              organizationId: batchOrgId,
+              lockKey,
+              batchPointsSnapshot: sliding12Snapshot,
+              displayPointsSnapshot,
+              activeStep: count,
+              triggerMode: 'fast_trigger',
+            });
+            return;
+          }
+        }
+
         console.log(`⏳ [TelemetryPipeline] '${normalizedServiceId}': Đang gom [${count}/12 điểm mới]. Chưa đủ 12 điểm nên chưa gửi vào mô hình AI...`);
         return;
       }
 
-      // Chống xử lý trùng lặp cùng 1 lô nếu mốc thời gian không vượt quá lô đã đánh giá
-      if (lastBucket && freshBatch.latestTimeBucket && freshBatch.latestTimeBucket.getTime() <= lastBucket.getTime()) {
+      // Chống xử lý trùng lặp cùng 1 lô hoặc chồng chéo lượt AI đang chạy dở
+      if (
+        this.isEvaluatingAiByService[lockKey] ||
+        (lastBucket && freshBatch.latestTimeBucket && freshBatch.latestTimeBucket.getTime() <= lastBucket.getTime())
+      ) {
         return;
       }
 
@@ -300,115 +348,244 @@ export class TelemetryPipelineService {
 
       console.log(`🎯 [TelemetryPipeline] '${normalizedServiceId}': ĐÃ GOM ĐỦ 12 ĐIỂM MỚI TINH (12/12)! Đẩy bất đồng bộ sang mô hình AI & tiếp tục gom lô mới ngay lập tức...`);
 
-      // 2. Chạy GRU và RCA hoàn toàn bất đồng bộ (non-blocking) ở background để không khóa lockKey
-      (async () => {
-        try {
-          const result = await TelemetryAggregatorService.evaluateAndDiagnoseService(normalizedServiceId, {
-            bucketSeconds: 5,
-            windowMinutes: 30,
-            forceRca: false,
-            autoTriggerRca: true,
-            providedSequence: batchPointsSnapshot,
-            clusterId: batchClusterId,
-            organizationId: batchOrgId,
-            onGruPrediction: (gruPred) => {
-              // Broadcast kết quả dự đoán GRU NGAY LẬP TỨC khi GRU vừa trả về (không đợi RCA)
-              broadcastTelemetryToUi({
-                type: 'ai_prediction',
-                data: {
-                  ...gruPred,
-                  organization_id: batchOrgId,
-                  cluster_id: batchClusterId,
-                  workload_name: normalizedServiceId,
-                  service_id: normalizedServiceId,
-                  active_step: 12,
-                  sequence: displayPointsSnapshot,
-                  evaluated_at: new Date().toISOString(),
-                  is_tumbling_batch: true,
-                },
-              });
-            },
-          });
-
-          // Nếu phát hiện nguy cơ cao -> Kích hoạt RCA & đề xuất khắc phục
-          if (result.rca_triggered && result.rca_diagnosis) {
-            console.log(`🎯 [TelemetryPipeline] RCA DIAGNOSIS on '${normalizedServiceId}': ${result.rca_diagnosis.root_cause.cause}`);
-
-            // Lưu snapshot 12 bước viễn trắc lúc xảy ra sự cố từ RAM vào PostgreSQL
-            await TelemetryBufferService.persistIncidentSnapshot(
-              result.rca_diagnosis.incident_id,
-              normalizedServiceId,
-              batchPointsSnapshot
-            );
-
-            broadcastTelemetryToUi({
-              type: 'incident',
-              data: {
-                id: result.rca_diagnosis.incident_id,
-                organization_id: batchOrgId,
-                cluster_id: batchClusterId,
-                service_id: normalizedServiceId,
-                title: `${result.rca_diagnosis.root_cause.cause} trên dịch vụ ${normalizedServiceId}`,
-                severity: result.rca_diagnosis.root_cause.severity,
-                cause: result.rca_diagnosis.root_cause.cause,
-                explanation: result.rca_diagnosis.explanation,
-                created_at: result.rca_diagnosis.created_at,
-              },
-            });
-
-            broadcastTelemetryToUi({
-              type: 'ai_recommendation',
-              data: {
-                id: result.rca_diagnosis.recommendation_id,
-                organization_id: batchOrgId,
-                incident_id: result.rca_diagnosis.incident_id,
-                recommendation: result.rca_diagnosis.recommendation.action,
-                action: result.rca_diagnosis.recommendation.action,
-                action_code: result.rca_diagnosis.recommendation.action,
-                reason: result.rca_diagnosis.recommendation.reason,
-                reasoning: result.rca_diagnosis.recommendation.reason,
-                priority: result.rca_diagnosis.recommendation.priority,
-                target_name: normalizedServiceId,
-                target_id: normalizedServiceId,
-                incident_title: `${result.rca_diagnosis.root_cause.cause} trên dịch vụ ${normalizedServiceId}`,
-                cluster_id: (result.rca_diagnosis as any)?.cluster_id || batchClusterId,
-                created_at: new Date().toISOString(),
-              },
-            });
-
-            await TelemetryPipelineService.evaluatePolicyAndTriggerAutonomousHealing(
-              {
-                ...result.rca_diagnosis,
-                organization_id: result.rca_diagnosis.organization_id || batchOrgId,
-              },
-              normalizedServiceId
-            );
-          } else if (!result.rca_triggered && (result.rule_evaluation?.anomalies?.length ?? 0) === 0) {
-            await TelemetryPipelineService.autoResolveIfRecovered(
-              normalizedServiceId,
-              batchClusterId,
-              batchPointsSnapshot,
-              batchOrgId
-            );
-          } else {
-            // Fallback: if RCA was triggered but AI Backend returned null/failed, or non-RCA anomalies remained,
-            // still verify pending completed actions without auto-closing incidents prematurely.
-            await TelemetryPipelineService.verifyPendingActionsOnFallback(
-              normalizedServiceId,
-              batchClusterId,
-              batchPointsSnapshot,
-              batchOrgId
-            );
-          }
-        } catch (bgErr: any) {
-          console.error(`[TelemetryPipeline] Async GRU/RCA error on ${normalizedServiceId}:`, bgErr?.message || bgErr);
-        }
-      })();
+      this.launchAsyncAiEvaluation({
+        serviceId: normalizedServiceId,
+        clusterId: batchClusterId,
+        organizationId: batchOrgId,
+        lockKey,
+        batchPointsSnapshot,
+        displayPointsSnapshot,
+        activeStep: 12,
+        triggerMode: 'tumbling_batch',
+      });
     } catch (err: any) {
       console.error(`[TelemetryPipeline] Processing error on ${normalizedServiceId}:`, err?.message || err);
     } finally {
       this.isProcessingService[lockKey] = false;
     }
+  }
+
+  /**
+   * Check whether the trailing N consecutive fresh points all violate reactive Rule Engine thresholds.
+   */
+  public static hasConsecutiveUrgentAnomalies(
+    serviceId: string,
+    freshPoints: any[],
+    consecutiveRequired: number = this.FAST_TRIGGER_CONSECUTIVE_POINTS
+  ): boolean {
+    if (!Array.isArray(freshPoints) || freshPoints.length < consecutiveRequired || consecutiveRequired <= 0) {
+      return false;
+    }
+    const startIdx = freshPoints.length - consecutiveRequired;
+    for (let i = startIdx; i < freshPoints.length; i++) {
+      const pt = freshPoints[i] || {};
+      const currRestart = Math.max(0, Number(pt.pod_restart_count ?? 0));
+      const prevRestart = i > 0 ? Math.max(0, Number(freshPoints[i - 1]?.pod_restart_count ?? currRestart)) : currRestart;
+      const stepRestartDelta = currRestart > prevRestart ? currRestart - prevRestart : 0;
+
+      const evalRes = RuleEngineService.evaluate({
+        service_id: serviceId,
+        metrics: {
+          cpu: Number(pt.cpu ?? 0),
+          ram: Number(pt.ram ?? 0),
+          disk: Number(pt.disk ?? 0),
+          latency: Number(pt.latency ?? 0),
+          request_rate: Number(pt.request_rate ?? 0),
+          http_5xx_rate: Number(pt.http_5xx_rate ?? 0),
+          pod_restart_count: currRestart,
+          replica_count: Number(pt.replica_count ?? 1),
+        },
+        pod_status: 'Running',
+        k8s_events: [],
+        restart_delta: stepRestartDelta,
+      });
+
+      if (!evalRes.requires_rca || evalRes.anomalies.length === 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Enforce 4 concurrency & safety guards before fast-triggering early AI/RCA on a partial batch.
+   */
+  public static async canFastTriggerService(
+    serviceId: string,
+    lockKey: string,
+    clusterId?: string | null,
+    organizationId?: string | null,
+    nowMs: number = Date.now()
+  ): Promise<boolean> {
+    if (isInfrastructureControlPlaneWorkload(serviceId)) return false;
+    if (this.isEvaluatingAiByService[lockKey]) return false;
+    if (nowMs - (this.lastFastTriggerAtMs[lockKey] || 0) < this.FAST_TRIGGER_COOLDOWN_MS) {
+      return false;
+    }
+    if (!organizationId || !isValidUuid(organizationId)) return false;
+
+    try {
+      const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const resolvedTarget = await WorkloadModel.resolveK8sTarget(serviceId, clusterId || null);
+      const canonicalTargetName = resolvedTarget.targetName || serviceId;
+      const targetAliasesLower = Array.from(
+        new Set([serviceId.toLowerCase(), canonicalTargetName.toLowerCase()].filter(Boolean))
+      );
+      const validTargetWorkloadId =
+        resolvedTarget.workloadId && uuidRegex.test(resolvedTarget.workloadId)
+          ? resolvedTarget.workloadId
+          : null;
+
+      return await runWithTenantContext(organizationId.trim(), null, async () => {
+        const runningRes = await pool.query(
+          `SELECT h.id
+           FROM healing_actions h
+           JOIN environments e ON e.id = h.environment_id
+           WHERE e.organization_id = $3::uuid
+             AND h.execution_status::text = 'RUNNING'
+             AND (LOWER(COALESCE(h.target_name, '')) = ANY($1) OR ($2::text IS NOT NULL AND h.target_id::text = $2))
+           LIMIT 1;`,
+          [targetAliasesLower, validTargetWorkloadId, organizationId.trim()]
+        );
+        return runningRes.rows.length === 0;
+      });
+    } catch (err: any) {
+      console.warn(`[TelemetryPipeline] Fast-trigger guard DB check failed on ${serviceId}:`, err?.message || err);
+      return false;
+    }
+  }
+
+  /**
+   * Shared non-blocking GRU + RCA + Policy/Verification dispatcher guarded by isEvaluatingAiByService.
+   */
+  private static launchAsyncAiEvaluation(params: {
+    serviceId: string;
+    clusterId: string;
+    organizationId: string;
+    lockKey: string;
+    batchPointsSnapshot: any[];
+    displayPointsSnapshot: any[];
+    activeStep: number;
+    triggerMode: 'tumbling_batch' | 'fast_trigger';
+  }): void {
+    const {
+      serviceId,
+      clusterId,
+      organizationId,
+      lockKey,
+      batchPointsSnapshot,
+      displayPointsSnapshot,
+      activeStep,
+      triggerMode,
+    } = params;
+
+    this.isEvaluatingAiByService[lockKey] = true;
+    (async () => {
+      try {
+        const result = await TelemetryAggregatorService.evaluateAndDiagnoseService(serviceId, {
+          bucketSeconds: 5,
+          windowMinutes: 30,
+          forceRca: false,
+          autoTriggerRca: true,
+          providedSequence: batchPointsSnapshot,
+          clusterId,
+          organizationId,
+          onGruPrediction: (gruPred) => {
+            // Broadcast kết quả dự đoán GRU NGAY LẬP TỨC khi GRU vừa trả về (không đợi RCA)
+            broadcastTelemetryToUi({
+              type: 'ai_prediction',
+              data: {
+                ...gruPred,
+                organization_id: organizationId,
+                cluster_id: clusterId,
+                workload_name: serviceId,
+                service_id: serviceId,
+                active_step: activeStep,
+                sequence: displayPointsSnapshot,
+                evaluated_at: new Date().toISOString(),
+                is_tumbling_batch: triggerMode === 'tumbling_batch',
+                is_fast_trigger: triggerMode === 'fast_trigger',
+              },
+            });
+          },
+        });
+
+        // Nếu phát hiện nguy cơ cao -> Kích hoạt RCA & đề xuất khắc phục
+        if (result.rca_triggered && result.rca_diagnosis) {
+          console.log(`🎯 [TelemetryPipeline] RCA DIAGNOSIS on '${serviceId}': ${result.rca_diagnosis.root_cause.cause}`);
+
+          // Lưu snapshot 12 bước viễn trắc lúc xảy ra sự cố từ RAM vào PostgreSQL
+          await TelemetryBufferService.persistIncidentSnapshot(
+            result.rca_diagnosis.incident_id,
+            serviceId,
+            batchPointsSnapshot
+          );
+
+          broadcastTelemetryToUi({
+            type: 'incident',
+            data: {
+              id: result.rca_diagnosis.incident_id,
+              organization_id: organizationId,
+              cluster_id: clusterId,
+              service_id: serviceId,
+              title: `${result.rca_diagnosis.root_cause.cause} trên dịch vụ ${serviceId}`,
+              severity: result.rca_diagnosis.root_cause.severity,
+              cause: result.rca_diagnosis.root_cause.cause,
+              explanation: result.rca_diagnosis.explanation,
+              created_at: result.rca_diagnosis.created_at,
+            },
+          });
+
+          broadcastTelemetryToUi({
+            type: 'ai_recommendation',
+            data: {
+              id: result.rca_diagnosis.recommendation_id,
+              organization_id: organizationId,
+              incident_id: result.rca_diagnosis.incident_id,
+              recommendation: result.rca_diagnosis.recommendation.action,
+              action: result.rca_diagnosis.recommendation.action,
+              action_code: result.rca_diagnosis.recommendation.action,
+              reason: result.rca_diagnosis.recommendation.reason,
+              reasoning: result.rca_diagnosis.recommendation.reason,
+              priority: result.rca_diagnosis.recommendation.priority,
+              target_name: serviceId,
+              target_id: serviceId,
+              incident_title: `${result.rca_diagnosis.root_cause.cause} trên dịch vụ ${serviceId}`,
+              cluster_id: (result.rca_diagnosis as any)?.cluster_id || clusterId,
+              created_at: new Date().toISOString(),
+            },
+          });
+
+          await TelemetryPipelineService.evaluatePolicyAndTriggerAutonomousHealing(
+            {
+              ...result.rca_diagnosis,
+              organization_id: result.rca_diagnosis.organization_id || organizationId,
+            },
+            serviceId
+          );
+        } else if (!result.rca_triggered && (result.rule_evaluation?.anomalies?.length ?? 0) === 0) {
+          await TelemetryPipelineService.autoResolveIfRecovered(
+            serviceId,
+            clusterId,
+            batchPointsSnapshot,
+            organizationId
+          );
+        } else {
+          // Fallback: if RCA was triggered but AI Backend returned null/failed, or non-RCA anomalies remained,
+          // still verify pending completed actions without auto-closing incidents prematurely.
+          await TelemetryPipelineService.verifyPendingActionsOnFallback(
+            serviceId,
+            clusterId,
+            batchPointsSnapshot,
+            organizationId
+          );
+        }
+      } catch (bgErr: any) {
+        console.error(`[TelemetryPipeline] Async GRU/RCA error on ${serviceId}:`, bgErr?.message || bgErr);
+      } finally {
+        delete TelemetryPipelineService.isEvaluatingAiByService[lockKey];
+      }
+    })();
   }
 
   /**
@@ -519,8 +696,8 @@ export class TelemetryPipelineService {
           rowHealthy = filteredEval.healthy;
         }
 
-        // Never stamp a premature failure before 55s
-        if (!rowHealthy && elapsedMs < 55_000) {
+        // Never stamp a premature failure before 45s
+        if (!rowHealthy && elapsedMs < 45_000) {
           continue;
         }
       }
@@ -710,7 +887,7 @@ export class TelemetryPipelineService {
           targetAliasesLower,
           validTargetWorkloadId,
           canonicalTargetName,
-          minAgeSeconds: isCleanRecovery ? 30 : 55,
+          minAgeSeconds: isCleanRecovery ? 30 : 45,
           resolveIncidentOnPass: isCleanRecovery,
         });
       } catch (err: any) {
