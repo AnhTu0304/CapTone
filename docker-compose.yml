@@ -145,7 +145,7 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       OPENAI_TIMEOUT_SECONDS: ${OPENAI_TIMEOUT_SECONDS:-30}
-      GRU_MODEL_PATH: ${GRU_MODEL_PATH:-saved_models/gru_risk_model_traffic_round4_8feature.pth}
+      GRU_MODEL_PATH: ${GRU_MODEL_PATH:-saved_models/gru_model_8feature_6rick_v1.pth}
       GRU_RISK_THRESHOLD: ${GRU_RISK_THRESHOLD:-}
       TRAFFIC_OVERLOAD_REQ_RATE: ${TRAFFIC_OVERLOAD_REQ_RATE:-40.0}
       OTEL_ENABLED: ${OTEL_ENABLED:-true}
