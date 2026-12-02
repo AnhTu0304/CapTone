@@ -669,6 +669,16 @@ export const AIPipelineFlowCanvas = ({
   );
 
   // Tính toán xác suất của 7 đầu rủi ro AI (đồng bộ chính xác với Hồ sơ xác suất rủi ro)
+  const isScaleDownIncidentActive = Boolean(
+    isAgentConnected &&
+      openServiceIncidentsCount > 0 &&
+      (latestIncCauseText.includes('underutilized') ||
+        latestIncCauseText.includes('dư thừa') ||
+        latestIncCauseText.includes('thu hẹp') ||
+        latestIncCauseText.includes('scale_down') ||
+        latestIncCauseText.includes('scale down'))
+  );
+
   const riskProbabilities = useMemo(() => {
     const map = {};
     const isPredictionHealthy =
@@ -678,7 +688,12 @@ export const AIPipelineFlowCanvas = ({
       prediction?.primary_risk === 'NORMAL';
 
     for (const action of ACTION_OUTCOME_NODES) {
-      if (isPredictionHealthy || !isAgentConnected) {
+      const isActiveScaleDownFallback =
+        isAgentConnected &&
+        action.riskKey === 'SCALE_DOWN_CANDIDATE' &&
+        isScaleDownIncidentActive;
+
+      if ((isPredictionHealthy || !isAgentConnected) && !isActiveScaleDownFallback) {
         const effectiveThreshold = action.threshold;
         map[action.riskKey] = {
           prob: 0,
@@ -694,8 +709,13 @@ export const AIPipelineFlowCanvas = ({
       const rawAiConf = prediction?.risk_outputs?.[action.riskKey]?.confidence;
       let probValue = 0;
 
-      if (rawAiConf !== undefined && rawAiConf !== null) {
+      if (rawAiConf !== undefined && rawAiConf !== null && parseFloat(rawAiConf) > 0) {
         probValue = parseFloat(rawAiConf);
+      } else if (isActiveScaleDownFallback) {
+        probValue = Math.max(
+          parseFloat(prediction?.confidence_score || 0),
+          parseFloat(latestIncident?.rca_confidence || 0.88)
+        );
       } else if (isDetected) {
         probValue = parseFloat(prediction?.confidence_score) || 0.85;
       } else if (prediction?.risk_score) {
@@ -712,15 +732,21 @@ export const AIPipelineFlowCanvas = ({
       const curCpuNum = parseFloat(liveMetrics.cpu?.latest) || 0;
       const curLatNum = parseFloat(liveMetrics.latency?.latest) || 0;
       const isScaleDownSuppressed =
+        !isScaleDownIncidentActive &&
         action.riskKey === 'SCALE_DOWN_CANDIDATE' &&
         (curReplicaNum <= 2 || curCpuNum >= 40 || curLatNum >= 250);
       if (isScaleDownSuppressed) {
         probValue = 0;
       }
-      const isExceeded = isAgentConnected && Boolean(prediction) && probValue >= effectiveThreshold && !isOomSuppressed && !isScaleDownSuppressed;
+      const isExceeded =
+        isAgentConnected &&
+        (Boolean(prediction) || isActiveScaleDownFallback) &&
+        probValue >= effectiveThreshold &&
+        !isOomSuppressed &&
+        !isScaleDownSuppressed;
       const percentVal = probValue * 100;
 
-      const displayPercentText = (!isAgentConnected || !prediction)
+      const displayPercentText = (!isAgentConnected || (!prediction && !isActiveScaleDownFallback))
         ? '0%'
         : percentVal >= 1
         ? `${Math.round(percentVal)}%`
@@ -744,6 +770,8 @@ export const AIPipelineFlowCanvas = ({
     prediction,
     isAgentConnected,
     isBenignDbCacheState,
+    isScaleDownIncidentActive,
+    latestIncident?.rca_confidence,
     liveMetrics.cpu?.latest,
     liveMetrics.latency?.latest,
     liveMetrics.replica_count?.latest,
@@ -1163,7 +1191,13 @@ export const AIPipelineFlowCanvas = ({
     prediction?.prediction_type === 'NORMAL' ||
     prediction?.primary_risk === 'NORMAL';
 
-  const rawRiskScore = isAgentConnected && !isPredictionHealthy ? parseFloat(prediction?.risk_score || 0) : 0;
+  const rawRiskScore =
+    isAgentConnected && (!isPredictionHealthy || isScaleDownOptimization)
+      ? Math.max(
+          !isPredictionHealthy ? parseFloat(prediction?.risk_score || 0) : 0,
+          isScaleDownOptimization ? (riskProbabilities?.SCALE_DOWN_CANDIDATE?.prob || 0) : 0
+        )
+      : 0;
   const hasAnyTriggeredRisk = isAgentConnected && !isPredictionHealthy && triggeredRisksList.length > 0;
   const isRiskDetected =
     isAgentConnected &&
