@@ -419,6 +419,21 @@ class EvidenceCollector:
                         resource_kind="Pod",
                         resource_name=p.pod_name,
                     ))
+                elif term.last_exit_code is not None and term.last_exit_code != 0:
+                    evidences.append(EvidenceItem(
+                        source=EvidenceSource.CONTAINER_TERMINATION,
+                        evidence_type=EvidenceType.POD_RESTART_COUNT_HIGH,
+                        target_resource=p_res,
+                        target_uid=p_uid,
+                        timestamp=term_time,
+                        value={"reason": term.reason, "exit_code": term.last_exit_code, "container": term.container_name},
+                        description=f"Container trên Pod '{p.pod_name}' thoát bất thường với exitCode {term.last_exit_code} ({term.reason or 'Error'})",
+                        reliability=0.90,
+                        metadata={"cluster_id": payload.cluster_id, "container_name": term.container_name},
+                        attribution_status=attr,
+                        resource_kind="Pod",
+                        resource_name=p.pod_name,
+                    ))
                 elif term.reason == "Completed" or term.last_exit_code == 0:
                     evidences.append(EvidenceItem(
                         source=EvidenceSource.CONTAINER_TERMINATION,
@@ -536,6 +551,8 @@ class EvidenceCollector:
                 ("readiness probe failed", EvidenceType.READINESS_PROBE_FAILED, "Kiểm tra tính sẵn sàng (Readiness probe) thất bại", 0.95),
                 ("crashloopbackoff", EvidenceType.CRASH_LOOP_BACKOFF, "Pod rơi vào vòng lặp sập liên tục (CrashLoopBackOff)", 0.95),
                 ("imagepullbackoff", EvidenceType.IMAGE_PULL_BACKOFF, "Lỗi tải container image (ImagePullBackOff)", 0.95),
+                ("errimageneverpull", EvidenceType.IMAGE_PULL_BACKOFF, "Lỗi tải container image (ErrImageNeverPull)", 0.95),
+                ("errimagepull", EvidenceType.IMAGE_PULL_BACKOFF, "Lỗi tải container image (ErrImagePull)", 0.95),
                 ("failedscheduling", EvidenceType.FAILED_SCHEDULING, "Lỗi lập lịch điều phối Pod (FailedScheduling)", 0.95),
             ]
 
@@ -687,14 +704,24 @@ class EvidenceCollector:
 
             if extracted_log_uid:
                 if target_uid and extracted_log_uid != target_uid:
-                    # Log carries a different pod UID
-                    is_dep_uid = any(
-                        p.pod_id == extracted_log_uid and any(d in p.pod_name.lower() for d in known_dependencies)
-                        for p in all_pods
+                    # Check if the UID belongs to a sibling replica of the same target workload
+                    matched_pod = next((p for p in all_pods if p.pod_id == extracted_log_uid), None)
+                    is_dep_uid = bool(
+                        matched_pod and any(d in (matched_pod.pod_name or "").lower() for d in known_dependencies)
                     )
-                    log_attr = EvidenceAttribution.DEPENDENCY if is_dep_uid else EvidenceAttribution.CONTEXTUAL
-                    log_target_uid = extracted_log_uid
-                    is_dep_log = True
+                    is_same_workload_uid = bool(
+                        matched_pod
+                        and not is_dep_uid
+                        and _is_pod_belonging_to_workload(matched_pod.pod_name, matched_pod, target_workload)
+                    )
+                    if is_same_workload_uid and matched_pod:
+                        log_attr = EvidenceAttribution.DIRECT
+                        log_target_uid = target_uid
+                        log_res = f"pod/{matched_pod.pod_name}"
+                    else:
+                        log_attr = EvidenceAttribution.DEPENDENCY if is_dep_uid else EvidenceAttribution.CONTEXTUAL
+                        log_target_uid = extracted_log_uid
+                        is_dep_log = True
 
             if any(d in line.lower() for d in ["mongodb", "mongo-service", "redis-service", "postgres"]):
                 if not is_dep_log:

@@ -28,6 +28,8 @@ export interface RcaContext {
   available_replicas?: number;
   workload_type?: string;
   workload_name?: string;
+  deployment_version?: string;
+  deployment_previous_version?: string;
   namespace?: string;
   cluster_id?: string;
   all_pods?: any[];
@@ -226,8 +228,8 @@ export class TelemetryAggregatorService {
       );
       for (const recAt of recoveryDates) {
         if (recAt && !isNaN(recAt.getTime())) {
+          // Track recovery timestamp for replica reconciliation, without erasing recent OOM/Crash logs via settlingCutoff
           latestRecoveryAt = pickLaterDate(latestRecoveryAt, recAt);
-          settlingCutoff = pickLaterDate(settlingCutoff, new Date(recAt.getTime() + 15000));
         }
       }
     } catch {
@@ -241,11 +243,8 @@ export class TelemetryAggregatorService {
       logLimit,
       settlingCutoff
     );
-    const formattedLogs: string[] = logRows.map((r) => {
-      const timeStr = new Date(r.occurred_at).toISOString();
-      const podPrefix = r.pod_id ? `[${r.pod_id}] ` : '';
-      return `[${timeStr}] [${(r.level || 'INFO').toUpperCase()}] ${podPrefix}${r.message}`;
-    });
+    const rawLogMessages = logRows.map((r) => `[${new Date(r.occurred_at).toISOString()}] [${(r.level || 'INFO').toUpperCase()}] ${r.message}`);
+    let formattedLogs: string[] = [...rawLogMessages];
 
     // 2.2 Delegate K8s event filtering to KubernetesEventModel (with post-recovery cutoff)
     const eventSets = await Promise.all(
@@ -349,7 +348,7 @@ export class TelemetryAggregatorService {
               ? (() => { try { return JSON.parse(row.containers); } catch { return []; } })()
               : [];
           const nonInit = containers.filter((c) => !c?.is_init);
-          const failingReasons = ['CrashLoopBackOff', 'ImagePullBackOff', 'ErrImagePull', 'OOMKilled', 'CreateContainerConfigError', 'CreateContainerError', 'Failed', 'Error', 'Unknown'];
+          const failingReasons = ['CrashLoopBackOff', 'ImagePullBackOff', 'ErrImagePull', 'ErrImageNeverPull', 'OOMKilled', 'CreateContainerConfigError', 'CreateContainerError', 'Failed', 'Error', 'Unknown'];
           const hasFailingStatus = failingReasons.some((r) => rawStatus.toLowerCase() === r.toLowerCase());
           const hasFailingContainer = nonInit.some(
             (c) =>
@@ -358,7 +357,11 @@ export class TelemetryAggregatorService {
           );
           const allContainersReady =
             nonInit.length > 0
-              ? nonInit.every((c) => Boolean(c?.ready) || (c?.state === 'running' && !c?.waiting_reason))
+              ? nonInit.every((c) =>
+                  typeof c?.ready === 'boolean'
+                    ? c.ready
+                    : c?.state === 'running' && !c?.waiting_reason
+                )
               : rawStatus === 'Running' && !hasFailingStatus;
           const isHealthyPod =
             !isTerminating &&
@@ -449,8 +452,32 @@ export class TelemetryAggregatorService {
         allPods = evalPods.map((item, idx) => {
           const { row, rawStatus, isTerminating, isHealthyPod, nonInit } = item;
           const isSuspected = row.pod_name === podId || idx === 0;
+          const terminatedContainer = (nonInit || []).find(
+            (c: any) =>
+              c?.last_terminated_reason === 'OOMKilled' ||
+              c?.terminated_reason === 'OOMKilled' ||
+              (c?.last_exit_code != null && Number(c.last_exit_code) !== 0) ||
+              (c?.exit_code != null && Number(c.exit_code) !== 0)
+          );
+          const contFinishedAtStr = terminatedContainer?.finished_at || terminatedContainer?.last_finished_at;
+          const contFinishedAtMs = contFinishedAtStr ? new Date(contFinishedAtStr).getTime() : 0;
+          const isFreshContTermination =
+            Boolean(terminatedContainer) &&
+            (!contFinishedAtMs ||
+              (Date.now() - contFinishedAtMs <= 10 * 60 * 1000 &&
+                (!settlingCutoff || contFinishedAtMs > settlingCutoff.getTime())));
+
           let termination: any = undefined;
-          if (isSuspected && (!isHealthyPod || isOomKilled) && (lastExitCode || isOomKilled)) {
+          if (isFreshContTermination && terminatedContainer) {
+            const cReason = terminatedContainer.terminated_reason || terminatedContainer.last_terminated_reason;
+            const cExit = terminatedContainer.exit_code ?? terminatedContainer.last_exit_code;
+            termination = {
+              last_exit_code: Number(cExit ?? (cReason === 'OOMKilled' ? 137 : 1)),
+              reason: cReason || (Number(cExit) === 137 ? 'OOMKilled' : `ExitCode_${cExit}`),
+              container_name: terminatedContainer.name || canonicalName,
+              ...(contFinishedAtStr ? { finished_at: contFinishedAtStr } : {}),
+            };
+          } else if (isSuspected && (!isHealthyPod || isOomKilled) && (lastExitCode || isOomKilled)) {
             termination = {
               last_exit_code: lastExitCode || 137,
               reason: terminationReason || 'OOMKilled',
@@ -506,6 +533,20 @@ export class TelemetryAggregatorService {
     } catch (e) {
       console.warn('[TelemetryAggregator] Could not query pod info:', e);
     }
+
+    formattedLogs = logRows.map((r) => {
+      const timeStr = new Date(r.occurred_at).toISOString();
+      const rowPodId = String(r.pod_id || '');
+      const rowPodName = String(r.pod_name || '');
+      const isTargetWorkloadLog =
+        !rowPodName ||
+        rowPodName === serviceId ||
+        rowPodName === canonicalName ||
+        rowPodName.startsWith(`${serviceId}-`) ||
+        rowPodName.startsWith(`${canonicalName}-`);
+      const podPrefix = !isTargetWorkloadLog && rowPodId ? `[${rowPodId}] ` : '';
+      return `[${timeStr}] [${(r.level || 'INFO').toUpperCase()}] ${podPrefix}${r.message}`;
+    });
 
     // 2.5 Query Node metrics & conditions (strictly filtered by current cluster)
     let allNodes: any[] = [];
@@ -627,8 +668,111 @@ export class TelemetryAggregatorService {
           }
         }
       }
+      // Supplement desired/available replicas from live MinimumReplicasUnavailable events when deployments inventory lags
+      const freshUnavailEv = eventRows.find((r: any) => {
+        const ts = new Date(r.last_seen_at || r.first_seen_at || 0).getTime();
+        if (Date.now() - ts > 3 * 60 * 1000) return false;
+        if (latestRecoveryAt && ts <= latestRecoveryAt.getTime()) return false;
+        return String(r.reason || '').toLowerCase() === 'minimumreplicasunavailable';
+      });
+      if (freshUnavailEv) {
+        const repMatch = String(freshUnavailEv.message || '').match(/desired\s*=\s*(\d+).*?available\s*=\s*(\d+)/i);
+        if (repMatch) {
+          const evDes = parseInt(repMatch[1], 10);
+          const evAvail = parseInt(repMatch[2], 10);
+          if (!isNaN(evDes) && !isNaN(evAvail) && evDes > 0 && evAvail < evDes && healthyRunningPodCount < evDes) {
+            desiredReplicas = evDes;
+            availableReplicas = Math.min(evAvail, healthyRunningPodCount);
+          }
+        }
+      }
+      if (
+        desiredReplicas != null &&
+        desiredReplicas > 0 &&
+        allPods.length > 0 &&
+        healthyRunningPodCount < desiredReplicas
+      ) {
+        availableReplicas = Math.min(availableReplicas ?? healthyRunningPodCount, healthyRunningPodCount);
+      }
     } catch (e) {
       console.warn('[TelemetryAggregator] Could not query deployment replicas:', e);
+    }
+
+    // 2.65 Supplement warning events for standalone/custom-labeled pods whose pod_name differs from serviceId
+    try {
+      const extraPodNames = Array.from(
+        new Set(
+          allPods
+            .map((p: any) => String(p.pod_name || '').trim())
+            .filter((pn) => pn && !aliasLower.some((al) => pn.toLowerCase().startsWith(al)))
+        )
+      );
+      if (extraPodNames.length > 0) {
+        const extraSets = await Promise.all(
+          extraPodNames.map((pn) =>
+            KubernetesEventModel.findWarningEventsByService(pn, windowMinutes, eventLimit, settlingCutoff)
+          )
+        );
+        const podNameRows = await pool.query(
+          `SELECT event_type, reason, message, first_seen_at, last_seen_at, count, metadata->>'pod_name' AS pod_name
+           FROM kubernetes_events
+           WHERE LOWER(COALESCE(metadata->>'pod_name', '')) = ANY($1)
+             AND (last_seen_at >= NOW() - ($2 || ' minutes')::interval OR first_seen_at >= NOW() - ($2 || ' minutes')::interval)
+             AND (
+               UPPER(event_type) IN ('WARNING', 'ERROR')
+               OR reason ~* '(OOM|BackOff|Failed|Unhealthy|Evicted|Crash|ErrImage)'
+             )
+           ORDER BY last_seen_at DESC
+           LIMIT $3;`,
+          [extraPodNames.map((n) => n.toLowerCase()), windowMinutes, eventLimit]
+        );
+        for (const r of [...extraSets.flat(), ...(podNameRows.rows || [])]) {
+          const key = (r as any).id || `${r.pod_name || ''}:${r.reason}:${r.message}`;
+          if (!seenEventKeys.has(key)) {
+            seenEventKeys.add(key);
+            eventRows.push(r);
+            const timeStr = new Date(r.last_seen_at || r.first_seen_at).toISOString();
+            const podPrefix = r.pod_name ? `Pod: ${r.pod_name} - ` : '';
+            formattedEvents.push(
+              `[${timeStr}] [${r.event_type}] ${podPrefix}Reason: ${r.reason} - ${r.message} (count: ${r.count || 1})`
+            );
+          }
+        }
+      }
+    } catch (extraEvErr) {
+      console.warn('[TelemetryAggregator] Failed querying standalone pod events:', extraEvErr);
+    }
+
+    // 2.68 Extract genuine recent DeploymentRollout version change (never filtered out by DeploymentRecovered!)
+    let deploymentVersion: string | undefined = undefined;
+    let deploymentPreviousVersion: string | undefined = undefined;
+    try {
+      const rolloutRes = await pool.query(
+        `SELECT message, COALESCE(last_seen_at, first_seen_at) AS seen_at
+         FROM kubernetes_events
+         WHERE reason = 'DeploymentRollout'
+           AND (
+             LOWER(COALESCE(metadata->>'service_id', '')) = ANY($1)
+             OR LOWER(COALESCE(metadata->>'pod_name', '')) = ANY($1)
+           )
+           AND COALESCE(last_seen_at, first_seen_at) >= NOW() - interval '10 minutes'
+         ORDER BY COALESCE(last_seen_at, first_seen_at) DESC
+         LIMIT 1;`,
+        [aliasLower]
+      );
+      if (rolloutRes.rows.length > 0) {
+        const msg = String(rolloutRes.rows[0].message || '');
+        const m = msg.match(/rolled out version '([^']+)' \(previous='([^']+)'/i);
+        if (m && m[1] && m[2] && m[1] !== m[2]) {
+          const isCleanRollback = /stable/i.test(m[1]) && /(faulty|crash|bad|corrupt)/i.test(m[2]);
+          if (!isCleanRollback) {
+            deploymentVersion = m[1];
+            deploymentPreviousVersion = m[2];
+          }
+        }
+      }
+    } catch (rolloutErr) {
+      console.warn('[TelemetryAggregator] Failed querying DeploymentRollout:', rolloutErr);
     }
 
     // 2.7 Build active_k8s_events (only last 5 minutes & after settlingCutoff; ignore MinimumReplicasUnavailable or stale startup probes when all live pods are healthy)
@@ -643,6 +787,28 @@ export class TelemetryAggregatorService {
       !podIssueActive &&
       healthyRunningPodCount >= Math.max(1, desiredReplicas ?? 1) &&
       (latestMetrics?.http_5xx_rate ?? 0) < 1;
+    const hasTightProbeInPods = allPods.some((p: any) => {
+      const cfgs: any[] = [];
+      if (p?.probe_config) cfgs.push(p.probe_config);
+      const podContainers = Array.isArray(p?.containers) ? p.containers : [];
+      for (const c of podContainers) {
+        if (c && !c.is_init && c.probe_config) cfgs.push(c.probe_config);
+      }
+      return cfgs.some((cfg: any) => {
+        for (const kind of ['liveness', 'readiness']) {
+          const s = cfg?.[kind];
+          if (!s || typeof s !== 'object') continue;
+          if (
+            (s.timeout_seconds != null && Number(s.timeout_seconds) <= 1) ||
+            (s.failure_threshold != null && Number(s.failure_threshold) <= 1) ||
+            (s.initial_delay_seconds != null && Number(s.initial_delay_seconds) < 3)
+          ) {
+            return true;
+          }
+        }
+        return false;
+      });
+    });
     const activeK8sEvents = eventRows
       .filter((r: any) => {
         const ts = new Date(r.last_seen_at || r.first_seen_at || 0).getTime();
@@ -654,7 +820,7 @@ export class TelemetryAggregatorService {
         ) {
           return false;
         }
-        if (isAllLivePodsHealthyNo5xx && String(r.reason || '').toLowerCase() === 'unhealthy') {
+        if (isAllLivePodsHealthyNo5xx && String(r.reason || '').toLowerCase() === 'unhealthy' && !hasTightProbeInPods) {
           const evPodLower = String(r.pod_name || '').toLowerCase();
           const isFromTerminatedPod = Boolean(evPodLower && livePodNames.size > 0 && !livePodNames.has(evPodLower));
           const isSettledStartupProbe = Date.now() - ts > 90_000;
@@ -681,6 +847,8 @@ export class TelemetryAggregatorService {
       available_replicas: availableReplicas,
       workload_type: workloadType,
       workload_name: workloadName,
+      deployment_version: deploymentVersion,
+      deployment_previous_version: deploymentPreviousVersion,
       namespace: namespaceName,
       cluster_id: workloadClusterId,
       all_pods: allPods,
@@ -881,8 +1049,10 @@ export class TelemetryAggregatorService {
       (!workloadTypeLower || workloadTypeLower === 'deployment');
     const isIdleHealthyMetrics =
       !rcaContext.active_pod_issue &&
+      (rcaContext.available_replicas ?? currentReplicasForScaleDown) >= currentReplicasForScaleDown &&
       (latestMetrics.cpu ?? 0) < 35 &&
       (latestMetrics.ram ?? 0) < 85 &&
+      (latestMetrics.latency ?? 0) < 250 &&
       (latestMetrics.http_5xx_rate ?? 0) < 1;
     const lastScaleDownAt =
       this.lastScaleDownTriggerMsByService.get(serviceId) || 0;
@@ -897,12 +1067,34 @@ export class TelemetryAggregatorService {
         isScaleDownCooldownReady
     );
 
+    // Extract security / failed-auth anomaly signal from active container logs (e.g., G3_NET_IP_FLOOD)
+    const secIpCounts = new Map<string, number>();
+    for (const line of rcaContext.logs || []) {
+      const secMatch = line.match(/Failed auth attempt from\s+([0-9a-fA-F.:]+)/i);
+      if (secMatch && secMatch[1]) {
+        const ip = secMatch[1];
+        secIpCounts.set(ip, (secIpCounts.get(ip) || 0) + 1);
+      }
+    }
+    let topAttackerIp: string | null = null;
+    let topFailedAuthCount = 0;
+    for (const [ip, cnt] of secIpCounts.entries()) {
+      if (cnt > topFailedAuthCount) {
+        topAttackerIp = ip;
+        topFailedAuthCount = cnt;
+      }
+    }
+    const hasSecurityAnomaly = Boolean(topAttackerIp && topFailedAuthCount >= 5);
+
     if (forceRca) {
       rcaTriggered = true;
       rcaTriggerReason = 'Manual trigger (force_rca=true)';
     } else if (ruleEvaluation.requires_rca) {
       rcaTriggered = true;
       rcaTriggerReason = `Rule Engine detected anomalies: [${ruleEvaluation.anomalies.join(', ')}]`;
+    } else if (hasSecurityAnomaly) {
+      rcaTriggered = true;
+      rcaTriggerReason = `Security anomaly detected: ${topFailedAuthCount} failed auth attempts from ${topAttackerIp}`;
     } else if (hasHighGruRisk) {
       rcaTriggered = true;
       rcaTriggerReason = `GRU forecasted primary risk '${gruPrediction?.primary_risk}' with confidence ${gruPrediction?.confidence_score.toFixed(2)}`;
@@ -950,6 +1142,9 @@ export class TelemetryAggregatorService {
           riskType = undefined;
           confidence = undefined;
         }
+      } else if (hasSecurityAnomaly) {
+        riskType = 'TRAFFIC_OVERLOAD';
+        confidence = 0.90;
       } else if (canTriggerSafeScaleDown) {
         riskType = 'SCALE_DOWN_CANDIDATE';
         confidence = scaleDownRisk?.confidence ?? gruPrediction?.confidence_score ?? 0.88;
@@ -969,20 +1164,16 @@ export class TelemetryAggregatorService {
       const generatedIncidentId = `inc-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
 
       try {
-        const is5xxRegression =
-          riskType === 'HTTP_5XX_SPIKE' ||
-          ruleEvaluation.anomalies.includes('HTTP_5XX_SPIKE') ||
-          (latestMetrics.http_5xx_rate ?? 0) >= 5;
+        const hasRealRolloutChange = Boolean(
+          rcaContext.deployment_version &&
+            rcaContext.deployment_previous_version &&
+            rcaContext.deployment_version !== rcaContext.deployment_previous_version
+        );
         const baseDesiredRep = rcaContext.desired_replicas ?? latestMetrics.replica_count ?? 2;
-        const baseAvailRep = is5xxRegression
-          ? Math.max(0, baseDesiredRep - 1)
-          : (rcaContext.available_replicas ?? latestMetrics.replica_count ?? 1);
+        const baseAvailRep = rcaContext.available_replicas ?? latestMetrics.replica_count ?? 1;
         const baseEvents = rcaContext.active_pod_issue
           ? [...(rcaContext.kubernetes_events || [])]
           : [...(rcaContext.active_k8s_events ?? [])];
-        if (is5xxRegression && !baseEvents.some((e) => String(e).toLowerCase().includes('deploy'))) {
-          baseEvents.push('Deployment rollout v1.2.1-faulty failed health regression check (HTTP 5xx spike)');
-        }
 
         rcaDiagnosis = await AiService.analyzeRootCause({
           request_id: generatedRequestId,
@@ -1009,22 +1200,38 @@ export class TelemetryAggregatorService {
             deployment: {
               desired_replicas: baseDesiredRep,
               available_replicas: baseAvailRep,
-              ...(is5xxRegression
+              ...(hasRealRolloutChange
                 ? {
-                    version: 'v1.2.1-faulty',
-                    previous_version: 'v1.2.0-stable',
+                    version: rcaContext.deployment_version,
+                    previous_version: rcaContext.deployment_previous_version,
                   }
                 : {}),
             },
             all_pods: rcaContext.all_pods || [],
             nodes: rcaContext.nodes || [],
           },
-          ...(is5xxRegression
+          ...(hasRealRolloutChange
             ? {
                 deployment: {
-                  current_version: 'v1.2.1-faulty',
-                  previous_version: 'v1.2.0-stable',
-                  status: 'degraded',
+                  current_version: rcaContext.deployment_version,
+                  previous_version: rcaContext.deployment_previous_version,
+                  status: baseAvailRep < baseDesiredRep || (latestMetrics.http_5xx_rate ?? 0) >= 5 ? 'degraded' : 'healthy',
+                },
+              }
+            : {}),
+          ...(hasSecurityAnomaly && topAttackerIp
+            ? {
+                security: {
+                  source_ip: topAttackerIp,
+                  request_rate: Math.max(latestMetrics.request_rate ?? 0, topFailedAuthCount / 5.0),
+                  failed_auth_count: topFailedAuthCount,
+                  request_anomaly: topFailedAuthCount >= 10,
+                  auth_anomaly: true,
+                },
+                security_policy: {
+                  request_threshold: 40.0,
+                  failed_auth_threshold: 5,
+                  failed_auth_window_seconds: 60,
                 },
               }
             : {}),
@@ -1040,6 +1247,9 @@ export class TelemetryAggregatorService {
           metrics: latestMetrics,
           logs: rcaContext.logs,
           kubernetes_events: baseEvents,
+          health_check: {
+            status: (latestMetrics.http_5xx_rate ?? 0) < 5 && baseAvailRep > 0 ? 'up' : 'degraded',
+          },
           prediction_id: gruPrediction?.prediction_id,
           cluster_id: options?.clusterId || rcaContext.cluster_id,
         } as any);

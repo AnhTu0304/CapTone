@@ -22,8 +22,10 @@ def _classify_event_status(reason: str, message: str, ev_type: str) -> str:
     if (
         "imagepullbackoff" in lower_reason
         or "errimagepull" in lower_reason
+        or "errimageneverpull" in lower_reason
         or "imagepullbackoff" in lower_msg
         or "errimagepull" in lower_msg
+        or "errimageneverpull" in lower_msg
         or "pulling image" in lower_msg
         or "failed to pull image" in lower_msg
     ):

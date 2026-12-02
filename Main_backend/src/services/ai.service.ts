@@ -913,14 +913,27 @@ export class AiService {
                LOWER(COALESCE(h.target_name, '')) = ANY($1)
                OR ($2::text IS NOT NULL AND (h.target_id::text = $2 OR LOWER(COALESCE(h.target_name, '')) = LOWER($2)))
              )
-             AND COALESCE(h.completed_at, h.started_at, h.created_at) > COALESCE((
-               SELECT MAX(inc.resolved_at)
-               FROM incidents inc
-               WHERE inc.status = 'RESOLVED'
-                 AND inc.resolved_at IS NOT NULL
-                 AND inc.resolved_at >= NOW() - interval '60 minutes'
-                 AND (LOWER(COALESCE(inc.target_name, '')) = ANY($1) OR ($2::text IS NOT NULL AND inc.target_id::text = $2))
-             ), '1970-01-01'::timestamptz)
+             AND COALESCE(h.completed_at, h.started_at, h.created_at) > GREATEST(
+               COALESCE((
+                 SELECT MAX(inc.resolved_at)
+                 FROM incidents inc
+                 WHERE inc.status = 'RESOLVED'
+                   AND inc.resolved_at IS NOT NULL
+                   AND inc.resolved_at >= NOW() - interval '60 minutes'
+                   AND (LOWER(COALESCE(inc.target_name, '')) = ANY($1) OR ($2::text IS NOT NULL AND inc.target_id::text = $2))
+               ), '1970-01-01'::timestamptz),
+               COALESCE((
+                 SELECT MAX(COALESCE(ke.last_seen_at, ke.first_seen_at))
+                 FROM kubernetes_events ke
+                 WHERE ke.reason = 'DeploymentRecovered'
+                   AND (ke.message LIKE '%to Healthy%' OR ke.message LIKE '%recovered from%')
+                   AND COALESCE(ke.last_seen_at, ke.first_seen_at) >= NOW() - interval '60 minutes'
+                   AND (
+                     LOWER(COALESCE(ke.metadata->>'service_id', '')) = ANY($1)
+                     OR LOWER(COALESCE(ke.metadata->>'pod_name', '')) = ANY($1)
+                   )
+               ), '1970-01-01'::timestamptz)
+             )
            ORDER BY h.completed_at DESC NULLS LAST, h.started_at DESC NULLS LAST, h.created_at DESC
            LIMIT 10;`,
           [targetAliasesLower, resolvedWorkloadId]
@@ -1084,6 +1097,12 @@ export class AiService {
     }
     if ((input as any).health_check) {
       rcaPayload.health_check = (input as any).health_check;
+    }
+    if ((input as any).security) {
+      rcaPayload.security = (input as any).security;
+    }
+    if ((input as any).security_policy) {
+      rcaPayload.security_policy = (input as any).security_policy;
     }
 
     if (!rcaPayload.pod_id) {

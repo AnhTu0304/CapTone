@@ -188,6 +188,7 @@ class RootCauseAnalysisAgent:
         incident_context = {
             "target_resource": f"pod/{kubernetes.target_pod_name or effective_payload.pod_id or 'workload'}",
             "target_uid": kubernetes.target_pod_id or effective_payload.pod_id,
+            "alt_target_uid": effective_payload.pod_id,
             "cluster_id": kubernetes_raw.cluster_id or effective_payload.cluster_id,
             "has_metrics": bool(effective_payload.metrics),
             "has_logs": bool(effective_payload.logs),

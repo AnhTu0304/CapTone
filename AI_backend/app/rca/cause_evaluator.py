@@ -237,7 +237,16 @@ class CauseEvaluator:
             high_ram_seq_count >= 3 or (has_gru_oom_risk and len(seq_points) == 0)
         )
 
-        if has_high_ram and (has_ram_trend or has_oom_log or has_node_mem_press or has_sustained_high_ram):
+        oom_restart_cnt = getattr(kubernetes_raw, "restart_count", 0) or 0
+        has_oom_signal_below_85 = (
+            has_oom_log
+            and not is_database_service
+            and (
+                oom_restart_cnt >= 1
+                or (payload and payload.metrics and (payload.metrics.ram or 0) >= 65.0)
+            )
+        )
+        if (has_high_ram and (has_ram_trend or has_oom_log or has_node_mem_press or has_sustained_high_ram)) or has_oom_signal_below_85:
             for_items = [
                 e.description for e in valid_evs
                 if e.evidence_type in {EvidenceType.HIGH_RAM_USAGE, EvidenceType.RAM_STEEP_INCREASE, EvidenceType.LOG_OOM_PATTERN, EvidenceType.NODE_MEMORY_PRESSURE}
@@ -600,10 +609,41 @@ class CauseEvaluator:
                 and payload.metrics.http_5xx_rate < 5.0
             )
         )
+        probe_restart_cnt = getattr(kubernetes_raw, "restart_count", 0) or 0
+        has_probe_conn_refused = any(
+            "connection refused" in str(e.description or "").lower()
+            or "connection refused" in str((e.value or "") if isinstance(e.value, str) else "").lower()
+            or "connection refused" in str(e.value.get("raw", "") if isinstance(e.value, dict) else "").lower()
+            for e in valid_evs
+            if e.evidence_type in {
+                EvidenceType.LIVENESS_PROBE_FAILED,
+                EvidenceType.READINESS_PROBE_FAILED,
+                EvidenceType.PROBE_TIMEOUT,
+            }
+        )
+        has_slow_tight_probe = bool(
+            has_tight_probe_cfg
+            and metrics_ok_for_probe
+            and payload
+            and payload.metrics
+            and (payload.metrics.latency or 0.0) >= 1000.0
+        )
+        has_insufficient_replicas_ev = EvidenceType.INSUFFICIENT_REPLICAS in ev_types
+        has_http_readiness_503 = any(
+            e.evidence_type == EvidenceType.READINESS_PROBE_FAILED
+            and ("503" in str(e.description or "") or "statuscode:" in str(e.description or "").lower())
+            for e in valid_evs
+        )
+        probe_healthy_fallback = bool(
+            has_healthy_probe_target
+            and probe_restart_cnt == 0
+            and not has_probe_conn_refused
+            and not has_insufficient_replicas_ev
+            and not has_http_readiness_503
+        )
         if (
-            has_probe_failed
-            and (has_tight_probe_cfg or has_healthy_probe_target)
-            and not has_crashloop
+            ((has_probe_failed and (has_tight_probe_cfg or probe_healthy_fallback)) or has_slow_tight_probe)
+            and (has_tight_probe_cfg or not has_crashloop)
             and not has_crash_log
             and not has_oom_killed
             and not has_oom_log
@@ -638,11 +678,19 @@ class CauseEvaluator:
             )
 
         # Diagnosed as unstable_pod ONLY when there is actual structural instability:
-        # e.g., CrashLoopBackOff, or high restart count (>= 3), or restart count >= 1 with probe failure
+        # e.g., CrashLoopBackOff, high restart count (>= 3), restart >= 1 with probe failure,
+        # or non-zero/non-137 container crash termination (exitCode=1 / Error).
+        has_crash_termination = any(
+            e.evidence_type == EvidenceType.POD_RESTART_COUNT_HIGH
+            and isinstance(e.value, dict)
+            and e.value.get("exit_code") not in (None, 0, 137)
+            for e in valid_evs
+        )
         has_structural_instability = (
             has_crashloop
             or (has_restarts and restart_count >= 3)
             or (has_probe_failed and restart_count >= 1)
+            or has_crash_termination
         )
         if has_structural_instability:
             for_items = [
@@ -669,7 +717,81 @@ class CauseEvaluator:
                 explanation="Pod ứng dụng ở trạng thái bất ổn định nghiêm trọng (khởi động lại nhiều lần hoặc rơi vào CrashLoopBackOff).",
             )
 
-        if has_5xx:
+        # ----------------------------------------------------
+        # 4.5 EVALUATE: SECURITY IP FLOOD & NETWORK_DEGRADATION (before generic HTTP 5xx fallback)
+        # ----------------------------------------------------
+        has_security_flood = bool(
+            payload
+            and getattr(payload, "security", None) is not None
+            and getattr(payload, "security_policy", None) is not None
+            and payload.security.supports_temporary_ip_block(
+                payload.security_policy.request_threshold,
+                payload.security_policy.failed_auth_threshold,
+            )
+        )
+        if has_security_flood and payload and payload.security:
+            sec = payload.security
+            return CauseEvaluationResult(
+                cause_code="network_degradation",
+                cause_label=self.CAUSE_LABELS["network_degradation"],
+                cause_label_vi=self.CAUSE_LABELS_VI["network_degradation"],
+                evidence_status="CONFIRMED",
+                confidence=0.90,
+                evidence_for=[
+                    f"Phát hiện lưu lượng tấn công / brute-force từ IP {sec.source_ip} "
+                    f"(failed_auth={sec.failed_auth_count or 0}, rate={sec.request_rate or 0:.1f} req/s)"
+                ],
+                evidence_against=[],
+                missing_evidence=[],
+                related_risks=related_risks,
+                symptoms=symptoms,
+                explanation=(
+                    f"Phát hiện tấn công IP flood / brute-force từ nguồn {sec.source_ip}; "
+                    "cần áp dụng NetworkPolicy chặn IP tạm thời (TEMPORARY_IP_BLOCK)."
+                ),
+            )
+
+        has_node_net_unavail = EvidenceType.NODE_NETWORK_UNAVAILABLE in ev_types
+        has_net_signal = EvidenceType.NETWORK_DEGRADATION_SIGNAL in ev_types
+        if has_node_net_unavail or has_net_signal:
+            net_for = [
+                e.description for e in valid_evs
+                if e.evidence_type in {
+                    EvidenceType.NODE_NETWORK_UNAVAILABLE,
+                    EvidenceType.NETWORK_DEGRADATION_SIGNAL,
+                    EvidenceType.HIGH_LATENCY,
+                }
+            ]
+            return CauseEvaluationResult(
+                cause_code="network_degradation",
+                cause_label=self.CAUSE_LABELS["network_degradation"],
+                cause_label_vi=self.CAUSE_LABELS_VI["network_degradation"],
+                evidence_status="CONFIRMED" if has_node_net_unavail else "PROBABLE",
+                confidence=0.92 if has_node_net_unavail else 0.80,
+                evidence_for=list(dict.fromkeys(net_for)),
+                evidence_against=[],
+                missing_evidence=[] if has_node_net_unavail else ["Cần kiểm tra thêm log CNI / tình trạng kết nối liên-Node"],
+                related_risks=related_risks,
+                symptoms=symptoms,
+                explanation=(
+                    "Phát hiện suy giảm kết nối mạng tầng cụm/Node Kubernetes (NetworkUnavailable hoặc lỗi CNI/mất gói), "
+                    "khác với lỗi nội bộ ứng dụng hay đứt kết nối đơn lẻ tới DB."
+                ),
+            )
+
+        is_idle_probe_blip = bool(
+            not has_crash_log
+            and not has_probe_failed
+            and payload
+            and payload.metrics
+            and (payload.metrics.request_rate or 0.0) <= 1.0
+            and (
+                not kubernetes_raw
+                or kubernetes_raw.desired_replicas is None
+                or kubernetes_raw.available_replicas == kubernetes_raw.desired_replicas
+            )
+        )
+        if has_5xx and not is_idle_probe_blip:
             for_items = [
                 e.description for e in valid_evs
                 if e.evidence_type == EvidenceType.HIGH_HTTP_5XX_RATE
@@ -739,10 +861,16 @@ class CauseEvaluator:
         # 6. EVALUATE: TRAFFIC_OVERLOAD
         # ----------------------------------------------------
         traffic_req_threshold = float(os.getenv("TRAFFIC_OVERLOAD_REQ_RATE", "900.0"))
+        is_latency_dominated = bool(
+            payload
+            and payload.metrics
+            and (payload.metrics.latency or 0.0) >= 1000.0
+            and (payload.metrics.request_rate or 0.0) < max(60.0, traffic_req_threshold * 1.5)
+        )
         has_high_req_rate = (
             EvidenceType.HIGH_REQUEST_RATE in ev_types
             or (payload and payload.metrics and payload.metrics.request_rate >= traffic_req_threshold)
-        )
+        ) and not is_latency_dominated
         if has_high_req_rate:
             for_items = [
                 e.description for e in valid_evs
@@ -764,37 +892,6 @@ class CauseEvaluator:
                 related_risks=related_risks,
                 symptoms=symptoms,
                 explanation="Lưu lượng yêu cầu dịch vụ tăng cao đột biến gây quá tải tài nguyên xử lý.",
-            )
-
-        # ----------------------------------------------------
-        # 6.5 EVALUATE: NETWORK_DEGRADATION
-        # ----------------------------------------------------
-        has_node_net_unavail = EvidenceType.NODE_NETWORK_UNAVAILABLE in ev_types
-        has_net_signal = EvidenceType.NETWORK_DEGRADATION_SIGNAL in ev_types
-        if has_node_net_unavail or has_net_signal:
-            net_for = [
-                e.description for e in valid_evs
-                if e.evidence_type in {
-                    EvidenceType.NODE_NETWORK_UNAVAILABLE,
-                    EvidenceType.NETWORK_DEGRADATION_SIGNAL,
-                    EvidenceType.HIGH_LATENCY,
-                }
-            ]
-            return CauseEvaluationResult(
-                cause_code="network_degradation",
-                cause_label=self.CAUSE_LABELS["network_degradation"],
-                cause_label_vi=self.CAUSE_LABELS_VI["network_degradation"],
-                evidence_status="CONFIRMED" if has_node_net_unavail else "PROBABLE",
-                confidence=0.92 if has_node_net_unavail else 0.80,
-                evidence_for=list(dict.fromkeys(net_for)),
-                evidence_against=[],
-                missing_evidence=[] if has_node_net_unavail else ["Cần kiểm tra thêm log CNI / tình trạng kết nối liên-Node"],
-                related_risks=related_risks,
-                symptoms=symptoms,
-                explanation=(
-                    "Phát hiện suy giảm kết nối mạng tầng cụm/Node Kubernetes (NetworkUnavailable hoặc lỗi CNI/mất gói), "
-                    "khác với lỗi nội bộ ứng dụng hay đứt kết nối đơn lẻ tới DB."
-                ),
             )
 
         # ----------------------------------------------------
@@ -876,11 +973,17 @@ class CauseEvaluator:
             and (err_val is None or err_val < 1.0)
         )
 
+        has_unready_workload_pod = any(
+            not getattr(p, "ready", True)
+            and not any(dep in (getattr(p, "pod_name", "") or "").lower() for dep in ("mongo", "redis", "postgres", "mysql"))
+            for p in (getattr(kubernetes_raw, "all_pods", None) or [])
+        )
         has_any_critical_fault = (
             has_oom_killed or has_high_ram or has_oom_log
             or has_image_pull or has_failed_sched
             or has_crash_log or has_5xx or has_crashloop or has_restarts
             or has_high_cpu or has_high_req_rate or has_high_latency
+            or has_insufficient_replicas_ev or has_unready_workload_pod
             or has_ai_overload_risk
         )
 

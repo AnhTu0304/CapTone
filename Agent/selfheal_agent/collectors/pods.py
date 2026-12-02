@@ -261,6 +261,7 @@ class PodSummary:
                 if c.waiting_reason in (
                     "ImagePullBackOff",
                     "ErrImagePull",
+                    "ErrImageNeverPull",
                     "CreateContainerConfigError",
                     "CreateContainerError",
                     "InvalidImageName",
@@ -329,6 +330,7 @@ class PodsCollector:
         "CrashLoopBackOff",
         "ImagePullBackOff",
         "ErrImagePull",
+        "ErrImageNeverPull",
         "CreateContainerConfigError",
         "CreateContainerError",
         "InvalidImageName",

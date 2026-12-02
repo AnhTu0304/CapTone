@@ -2,7 +2,7 @@
   "title": "Master Summary of All 8 RCA Self-Healing Actions",
   "total_actions_tested": 8,
   "all_passed": true,
-  "tested_at": "2026-11-24T08:37:59.433585+00:00",
+  "tested_at": "2026-12-02T09:09:12.303151+00:00",
   "actions": [
     {
       "id": "01",
@@ -81,9 +81,9 @@
       "action": "TEMPORARY_IP_BLOCK",
       "file_name": "07_action_TEMPORARY_IP_BLOCK.json",
       "scenario_title": "Khóa tạm thời IP tấn công (Temporary IP Block)",
-      "root_cause": "UNKNOWN",
-      "severity": "LOW",
-      "recommendation_priority": "LOW",
+      "root_cause": "Network degradation",
+      "severity": "MEDIUM",
+      "recommendation_priority": "MEDIUM",
       "target_type": null,
       "target_name": null,
       "status": "PASSED"

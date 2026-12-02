@@ -911,12 +911,24 @@ export class TelemetryPipelineService {
              LOWER(COALESCE(h.target_name, '')) = ANY($1)
              OR ($4::text IS NOT NULL AND h.target_id::text = $4::text)
            )
-           AND (h.action_type_id = $2 OR h.execution_status::text IN ('PENDING', 'RUNNING') OR (h.execution_status::text IN ('COMPLETED', 'SUCCEEDED') AND h.completed_at >= NOW() - interval '35 seconds'))
            AND (
-             (h.approval_status = 'PENDING' AND h.execution_status = 'PENDING')
-             OR (h.execution_status = 'RUNNING')
+             (
+               h.action_type_id = $2
+               AND h.approval_status = 'PENDING'
+               AND h.execution_status = 'PENDING'
+               AND NOT EXISTS (
+                 SELECT 1 FROM approvals ap
+                 WHERE ap.healing_action_id = h.id
+                   AND ap.status = 'PENDING'
+                   AND ap.expires_at IS NOT NULL
+                   AND ap.expires_at < NOW()
+               )
+             )
+             OR h.execution_status::text = 'RUNNING'
+             OR (h.execution_status::text IN ('COMPLETED', 'SUCCEEDED') AND h.completed_at >= NOW() - interval '35 seconds')
              OR (
-               NOT (
+               h.action_type_id = $2
+               AND NOT (
                  h.execution_status = 'FAILED'
                  AND EXISTS (
                    SELECT 1 FROM recovery_verifications rv
@@ -1022,13 +1034,14 @@ export class TelemetryPipelineService {
         threshold: 45,
       };
       let clusterGlobalMode = 'AUTONOMOUS';
+      let approvalTimeoutMin = 30;
 
       try {
         let guardThreshold = 45;
         let restartWindowMin = 15;
         if (policy.organization_id) {
           const guardRes = await pool.query(
-            `SELECT blast_radius_threshold, restart_time_window, max_restarts, global_mode 
+            `SELECT blast_radius_threshold, restart_time_window, max_restarts, approval_timeout, global_mode 
              FROM cluster_safety_guards 
              WHERE organization_id = $1 
              ORDER BY cluster_id NULLS LAST 
@@ -1038,6 +1051,7 @@ export class TelemetryPipelineService {
           if (guardRes.rows.length > 0) {
             guardThreshold = Number(guardRes.rows[0].blast_radius_threshold) || 45;
             restartWindowMin = Number(guardRes.rows[0].restart_time_window) || 15;
+            approvalTimeoutMin = Math.max(5, Number(guardRes.rows[0].approval_timeout) || 30);
             clusterGlobalMode = String(guardRes.rows[0].global_mode || 'AUTONOMOUS').toUpperCase();
           }
         }
@@ -1146,10 +1160,11 @@ export class TelemetryPipelineService {
 
           await pool.query(
             `INSERT INTO approvals (healing_action_id, status, reason, requested_at, expires_at)
-             VALUES ($1, 'PENDING', $2, NOW(), NOW() + interval '24 hours');`,
+             VALUES ($1, 'PENDING', $2, NOW(), NOW() + ($3 || ' minutes')::interval);`,
             [
               pendingActionId,
               hitlReason,
+              approvalTimeoutMin,
             ]
           );
 

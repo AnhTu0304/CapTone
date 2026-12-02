@@ -174,7 +174,7 @@ export class LogModel {
     windowMinutes: number = 30,
     limit: number = 30,
     afterTimestamp?: Date | null
-  ): Promise<Array<{ level: string; message: string; occurred_at: Date; pod_id?: string }>> {
+  ): Promise<Array<{ level: string; message: string; occurred_at: Date; pod_id?: string; pod_name?: string }>> {
     const safeLimit = Math.min(Math.max(1, Number(limit) || 30), 200);
     const candidateLimit = Math.min(2000, Math.max(safeLimit * 25, 500));
     const hasAfterCutoff =
@@ -183,7 +183,7 @@ export class LogModel {
     const query = `
       WITH candidate_logs AS (
         (
-          SELECT id, level, message, occurred_at, metadata->>'pod_id' AS pod_id
+          SELECT id, level, message, occurred_at, COALESCE(pod_id::text, metadata->>'pod_id') AS pod_id, COALESCE(metadata->>'pod_name', '') AS pod_name
           FROM logs
           WHERE metadata->>'service_id' = $1
             AND UPPER(level) IN ('FATAL', 'CRITICAL', 'ERROR', 'WARN', 'WARNING')
@@ -193,7 +193,7 @@ export class LogModel {
         )
         UNION ALL
         (
-          SELECT id, level, message, occurred_at, metadata->>'pod_id' AS pod_id
+          SELECT id, level, message, occurred_at, COALESCE(pod_id::text, metadata->>'pod_id') AS pod_id, COALESCE(metadata->>'pod_name', '') AS pod_name
           FROM logs
           WHERE metadata->>'service_id' = $1
             AND occurred_at >= NOW() - ($2 || ' minutes')::interval${afterClause}
@@ -202,7 +202,7 @@ export class LogModel {
         )
         UNION ALL
         (
-          SELECT id, level, message, occurred_at, metadata->>'pod_id' AS pod_id
+          SELECT id, level, message, occurred_at, COALESCE(pod_id::text, metadata->>'pod_id') AS pod_id, COALESCE(metadata->>'pod_name', '') AS pod_name
           FROM logs
           WHERE service_id = $1
             AND occurred_at >= NOW() - ($2 || ' minutes')::interval${afterClause}
@@ -211,7 +211,7 @@ export class LogModel {
         )
         UNION ALL
         (
-          SELECT id, level, message, occurred_at, metadata->>'pod_id' AS pod_id
+          SELECT id, level, message, occurred_at, COALESCE(pod_id::text, metadata->>'pod_id') AS pod_id, COALESCE(metadata->>'pod_name', '') AS pod_name
           FROM logs
           WHERE service_id IN (SELECT id::text FROM workloads WHERE name = $1 OR id::text = $1)
             AND occurred_at >= NOW() - ($2 || ' minutes')::interval${afterClause}
@@ -220,7 +220,7 @@ export class LogModel {
         )
         UNION ALL
         (
-          SELECT id, level, message, occurred_at, metadata->>'pod_id' AS pod_id
+          SELECT id, level, message, occurred_at, COALESCE(pod_id::text, metadata->>'pod_id') AS pod_id, COALESCE(metadata->>'pod_name', '') AS pod_name
           FROM logs
           WHERE pod_id IN (SELECT id FROM pods WHERE name LIKE $1 || '%')
             AND occurred_at >= NOW() - ($2 || ' minutes')::interval${afterClause}
@@ -229,7 +229,7 @@ export class LogModel {
         )
       ),
       deduped_logs AS (
-        SELECT DISTINCT ON (id) id, level, message, occurred_at, pod_id
+        SELECT DISTINCT ON (id) id, level, message, occurred_at, pod_id, pod_name
         FROM candidate_logs
       ),
       prioritized_logs AS (
@@ -239,6 +239,7 @@ export class LogModel {
           message,
           occurred_at,
           pod_id,
+          pod_name,
           CASE 
             WHEN UPPER(level) IN ('FATAL', 'CRITICAL') THEN 1
             WHEN UPPER(level) = 'ERROR' THEN 2
@@ -248,7 +249,7 @@ export class LogModel {
           END AS priority_score
         FROM deduped_logs
       )
-      SELECT level, message, occurred_at, pod_id
+      SELECT level, message, occurred_at, pod_id, pod_name
       FROM (
         SELECT * FROM prioritized_logs
         ORDER BY priority_score ASC, occurred_at DESC

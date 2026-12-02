@@ -82,9 +82,11 @@ class EvidenceValidator:
                 continue
 
             # D. Resource Identity & Pod UID Check (DEF-01 / A03 / A04 / A14)
-            if target_pod_uid and ev.source != EvidenceSource.NODE_CONDITION and ev.resource_kind != "Node":
+            alt_target_pod_uid = incident_context.get("alt_target_uid")
+            accepted_pod_uids = {uid for uid in (target_pod_uid, alt_target_pod_uid) if uid}
+            if target_pod_uid and ev.source != EvidenceSource.NODE_CONDITION and ev.resource_kind not in ("Node", "Deployment"):
                 if ev.target_uid:
-                    if ev.target_uid == target_pod_uid:
+                    if ev.target_uid in accepted_pod_uids:
                         ev.metadata["is_current_pod"] = True
                     elif ev.target_uid in historical_uids:
                         # Old Pod that was replaced prior to current state (A14)

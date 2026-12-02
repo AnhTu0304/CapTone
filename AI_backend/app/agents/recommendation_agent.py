@@ -214,9 +214,17 @@ class RecommendationAgent:
                 and getattr(kubernetes.deployment, "version", None)
                 and kubernetes.deployment.previous_version != kubernetes.deployment.version
             )
-            if has_prev_version:
+            has_bad_image_ev = any(
+                tok in str(e).lower()
+                for e in (getattr(conclusion, "evidence", None) or getattr(conclusion, "evidence_for", None) or [])
+                for tok in ("imagepullbackoff", "errimagepull", "errimageneverpull")
+            )
+            if has_prev_version or has_bad_image_ev:
                 action = "ROLLBACK_DEPLOYMENT"
-                reason = f"Sự cố có tương quan trực tiếp với bản triển khai vừa cập nhật ({kubernetes.deployment.version}); đề xuất hoàn nguyên về phiên bản ổn định trước đó ({kubernetes.deployment.previous_version})"
+                if has_prev_version:
+                    reason = f"Sự cố có tương quan trực tiếp với bản triển khai vừa cập nhật ({kubernetes.deployment.version}); đề xuất hoàn nguyên về phiên bản ổn định trước đó ({kubernetes.deployment.previous_version})"
+                else:
+                    reason = "Phát hiện lỗi kéo container image (ImagePullBackOff / ErrImageNeverPull) trên bản triển khai mới; đề xuất hoàn nguyên (ROLLBACK_DEPLOYMENT) về bản ổn định trước đó."
             else:
                 action = "REPLACE_POD"
                 reason = "Phát hiện lỗi triển khai (Deployment Failure) nhưng không tìm thấy phiên bản ổn định trước đó để Rollback; đề xuất tạo mới lại Pod (REPLACE_POD) để thử lại quá trình khởi tạo."
@@ -797,7 +805,8 @@ class RecommendationAgent:
         detail_suffix = f" Lỗi gần nhất: {latest_err}." if latest_err else ""
         cause_label_vi = getattr(conclusion, "cause_label_vi", None) or RootCauseAnalysisAgent.CAUSE_LABELS_VI.get(cause, getattr(conclusion, "cause_label", cause))
 
-        replace_failed = (
+        is_pod_lifecycle_action = action in {"RESTART_POD", "REPLACE_POD"}
+        replace_failed = is_pod_lifecycle_action and (
             (prev_act_norm == "REPLACE_POD" and previous_action_result in {"FAILED", "PARTIAL"})
             or "REPLACE_POD" in blocked_set
             or consecutive_failures >= 3
