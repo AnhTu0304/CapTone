@@ -16,15 +16,18 @@ import {
 } from '../utils/systemServiceFilter';
 import { HealingActionModel } from '../models/healingAction.model';
 import { isValidUuid, runWithTenantContext } from '../config/dbContext';
+import { RuleEngineService } from './ruleEngine.service';
 
 export class TelemetryPipelineService {
   private static isRunning = false;
   private static intervalHandle: NodeJS.Timeout | null = null;
   private static readonly STATE_TTL_MS = 30 * 60 * 1000;
+  private static readonly SLIDING_VERIFY_THROTTLE_MS = 10_000;
   // Boundary tracking: only take time-buckets STRICTLY AFTER this timestamp
   private static lastEvaluatedBucketTimestamp: Record<string, Date | null> = {};
   private static urgentReasonByService: Record<string, string> = {};
   private static isProcessingService: Record<string, boolean> = {};
+  private static lastSlidingVerifyCheckMs: Record<string, number> = {};
 
   private static buildLockKey(serviceId: string, organizationId: string, clusterId: string): string {
     return `${organizationId.trim().toLowerCase()}:${clusterId.trim()}:${serviceId.trim()}`;
@@ -37,6 +40,7 @@ export class TelemetryPipelineService {
           delete this.lastEvaluatedBucketTimestamp[key];
           delete this.urgentReasonByService[key];
           delete this.isProcessingService[key];
+          delete this.lastSlidingVerifyCheckMs[key];
         }
       }
     }
@@ -252,8 +256,25 @@ export class TelemetryPipelineService {
         },
       });
 
-      // NẾU CHƯA ĐỦ 12 ĐIỂM MỚI: CHỜ TIẾP, TUYỆT ĐỐI CHƯA GỬI VÀO MÔ HÌNH AI!
+      // NẾU CHƯA ĐỦ 12 ĐIỂM MỚI: KIỂM TRA NHANH HẬU KIỂM TRƯỢT (SLIDING WINDOW) ĐỂ CHỐT TRONG ~35-50s THAY VÌ CHỜ SANG LÔ 60s THỨ HAI!
       if (count < 12) {
+        const nowMs = Date.now();
+        if (
+          !isInfrastructureControlPlaneWorkload(normalizedServiceId) &&
+          displayPoints.length >= 4 &&
+          nowMs - (this.lastSlidingVerifyCheckMs[lockKey] || 0) >= this.SLIDING_VERIFY_THROTTLE_MS
+        ) {
+          this.lastSlidingVerifyCheckMs[lockKey] = nowMs;
+          const slidingSnapshot = [...displayPoints];
+          void this.verifyPendingActionsFromSlidingWindow(
+            normalizedServiceId,
+            batchClusterId,
+            slidingSnapshot,
+            batchOrgId
+          ).catch((err) => {
+            console.warn(`[TelemetryPipeline] Sliding verification error on ${normalizedServiceId}:`, err?.message || err);
+          });
+        }
         console.log(`⏳ [TelemetryPipeline] '${normalizedServiceId}': Đang gom [${count}/12 điểm mới]. Chưa đủ 12 điểm nên chưa gửi vào mô hình AI...`);
         return;
       }
@@ -476,13 +497,13 @@ export class TelemetryPipelineService {
 
       if (postFilter.hasTimestamps) {
         const minRequiredSamples =
-          elapsedMs >= 115_000
+          elapsedMs >= 75_000
             ? 3
-            : elapsedMs >= 90_000
+            : elapsedMs >= 45_000
               ? 4
               : RecoveryVerificationService.MIN_POST_ACTION_SEQUENCE_SAMPLES;
-        if (postFilter.filtered.length < minRequiredSamples && elapsedMs < 150_000) {
-          // Wait for next batch unless >=90s (>=4 samples), >=115s (>=3 samples), or 150s failsafe reached
+        if (postFilter.filtered.length < minRequiredSamples && elapsedMs < 110_000) {
+          // Wait for next window unless >=45s (>=4 samples), >=75s (>=3 samples), or 110s failsafe reached
           continue;
         }
         evalSeq = postFilter.filtered;
@@ -498,8 +519,8 @@ export class TelemetryPipelineService {
           rowHealthy = filteredEval.healthy;
         }
 
-        // Never stamp a premature failure before 65s
-        if (!rowHealthy && elapsedMs < 65_000) {
+        // Never stamp a premature failure before 55s
+        if (!rowHealthy && elapsedMs < 55_000) {
           continue;
         }
       }
@@ -593,11 +614,107 @@ export class TelemetryPipelineService {
           targetAliasesLower,
           validTargetWorkloadId,
           canonicalTargetName,
-          minAgeSeconds: 45,
+          minAgeSeconds: 35,
           resolveIncidentOnPass: false,
         });
       } catch (err: any) {
         console.warn(`[TelemetryPipelineService] Fallback verification warning for ${serviceId}:`, err?.message || err);
+      }
+    });
+  }
+
+  /**
+   * Sliding-window fast verifier triggered while accumulating the next 60s tumbling batch:
+   * Avoids forcing an extra 60s boundary wait when >= 4 clean post-settling samples (~35-50s total)
+   * have already arrived strictly after action completion + grace window.
+   */
+  public static async verifyPendingActionsFromSlidingWindow(
+    serviceId: string,
+    clusterId?: string | null,
+    slidingSequence?: any[],
+    organizationId?: string | null
+  ): Promise<void> {
+    if (!organizationId || !isValidUuid(organizationId)) return;
+    const seq = Array.isArray(slidingSequence) ? slidingSequence : [];
+    if (seq.length < 4) return;
+    const scopedOrgId = organizationId.trim();
+    return await runWithTenantContext(scopedOrgId, null, async () => {
+      try {
+        const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        const resolvedTarget = await WorkloadModel.resolveK8sTarget(serviceId, clusterId || null);
+        const canonicalTargetName = resolvedTarget.targetName || serviceId;
+        const targetAliasesLower = Array.from(
+          new Set([serviceId.toLowerCase(), canonicalTargetName.toLowerCase()].filter(Boolean))
+        );
+        const validTargetWorkloadId =
+          resolvedTarget.workloadId && uuidRegex.test(resolvedTarget.workloadId)
+            ? resolvedTarget.workloadId
+            : null;
+
+        // Quick pre-check: exit immediately if no pending unverified action aged >= 30s exists
+        const pendingRes = await pool.query(
+          `SELECT h.id
+           FROM healing_actions h
+           JOIN environments e ON e.id = h.environment_id
+           WHERE e.organization_id = $3::uuid
+             AND h.execution_status = 'RUNNING'
+             AND COALESCE(h.result->>'agent_status', '') IN ('COMPLETED', 'SUCCEEDED')
+             AND COALESCE((h.result->>'agent_completed_at')::timestamptz, h.started_at, NOW()) <= NOW() - interval '30 seconds'
+             AND (LOWER(COALESCE(h.target_name, '')) = ANY($1) OR ($2::text IS NOT NULL AND h.target_id::text = $2))
+             AND NOT EXISTS (SELECT 1 FROM recovery_verifications rv WHERE rv.healing_action_id = h.id)
+           LIMIT 1;`,
+          [targetAliasesLower, validTargetWorkloadId, scopedOrgId]
+        );
+        if (pendingRes.rows.length === 0) return;
+
+        const latestPt = seq[seq.length - 1] || {};
+        const tailBasePt = seq[Math.max(0, seq.length - 4)] || seq[0] || {};
+        const restartDelta = Math.max(0, Number(latestPt.pod_restart_count ?? 0) - Number(tailBasePt.pod_restart_count ?? 0));
+        let desiredReplicas: number | null = null;
+        let availableReplicas: number | null = null;
+        if (validTargetWorkloadId) {
+          const depRes = await pool.query(
+            `SELECT desired_replicas, available_replicas FROM deployments WHERE workload_id = $1::uuid LIMIT 1;`,
+            [validTargetWorkloadId]
+          ).catch(() => ({ rows: [] as any[] }));
+          if (depRes.rows[0]) {
+            desiredReplicas = depRes.rows[0].desired_replicas ?? null;
+            availableReplicas = depRes.rows[0].available_replicas ?? null;
+          }
+        }
+        const ruleEval = RuleEngineService.evaluate({
+          service_id: serviceId,
+          metrics: {
+            cpu: Number(latestPt.cpu ?? 0),
+            ram: Number(latestPt.ram ?? 0),
+            disk: Number(latestPt.disk ?? 0),
+            latency: Number(latestPt.latency ?? 0),
+            request_rate: Number(latestPt.request_rate ?? 0),
+            http_5xx_rate: Number(latestPt.http_5xx_rate ?? 0),
+            pod_restart_count: Number(latestPt.pod_restart_count ?? 0),
+            replica_count: Number(latestPt.replica_count ?? 1),
+          },
+          pod_status: 'Running',
+          k8s_events: [],
+          restart_delta: restartDelta,
+          desired_replicas: desiredReplicas,
+          available_replicas: availableReplicas,
+        });
+        const isCleanRecovery = !ruleEval.requires_rca && ruleEval.anomalies.length === 0 && restartDelta === 0;
+
+        await this.verifyPendingActionsForBatch({
+          serviceId,
+          clusterId,
+          providedSequence: seq,
+          scopedOrgId,
+          targetAliasesLower,
+          validTargetWorkloadId,
+          canonicalTargetName,
+          minAgeSeconds: isCleanRecovery ? 30 : 55,
+          resolveIncidentOnPass: isCleanRecovery,
+        });
+      } catch (err: any) {
+        console.warn(`[TelemetryPipelineService] Sliding verification warning for ${serviceId}:`, err?.message || err);
       }
     });
   }

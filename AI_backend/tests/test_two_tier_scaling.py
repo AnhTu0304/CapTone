@@ -549,3 +549,67 @@ def test_recommendation_agent_scales_to_5_with_missing_pod_latency_and_blocks_he
     )
     assert rec_no_replace.action == "NO_ACTION"
     assert "Running/Ready" in rec_no_replace.reason
+
+
+def test_recommendation_agent_burst_scales_plus_two_on_strong_cpu_rps_without_high_latency():
+    """Verify strong CPU + RPS surge (or extreme solo CPU/RPS) burst-scales +2 even when latency < 450ms."""
+    from app.agents.historical_incident_agent import HistoricalContext
+    from app.schemas.metrics import MetricPoint
+
+    agent = RecommendationAgent()
+    k8s_2pods = KubernetesData(
+        namespace="test-lab",
+        workload_name="ecommerce-store-app",
+        workload_type="Deployment",
+        desired_replicas=2,
+        available_replicas=2,
+        pod_status="Running",
+        restart_count=0,
+        all_pods=[
+            PodInfo(pod_name="eco-1", status="Running", ready=True, cpu_usage_pct=88.0, latency_ms=120.0, request_rate=55.0),
+            PodInfo(pod_name="eco-2", status="Running", ready=True, cpu_usage_pct=86.0, latency_ms=115.0, request_rate=55.0),
+        ],
+        nodes=[
+            NodeInfo(node_name="minikube-m02", status="Ready", conditions=NodeConditions(Ready=True), free_memory_bytes=6 * 1024 * 1024 * 1024),
+        ],
+    )
+    rca_overload = RCAConclusion(
+        result=RootCauseResult(cause="CPU saturation with high RPS", confidence=0.90, severity="HIGH", evidence_status="CONFIRMED"),
+        evidence=["CPU 87%, RPS 110/s, latency 120ms"],
+        cause_code="cpu_saturation",
+        explanation="Heavy compute and request surge without extreme latency",
+    )
+
+    rec_cpu_rps = agent.recommend(
+        conclusion=rca_overload,
+        kubernetes=k8s_2pods,
+        historical=HistoricalContext(),
+        metrics=MetricPoint(cpu=87.0, ram=40.0, disk=12.0, latency=120.0, request_rate=110.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=2),
+    )
+    assert rec_cpu_rps.action == "SCALE_REPLICAS"
+    assert rec_cpu_rps.action_parameters.target_replicas == 4
+    assert "tăng nhanh +2 bản sao" in rec_cpu_rps.reason
+
+    # Extreme RPS (>= 160) even with moderate CPU & low latency also triggers +2
+    k8s_2pods_rps = k8s_2pods.model_copy(
+        update={
+            "all_pods": [
+                PodInfo(pod_name="eco-1", status="Running", ready=True, cpu_usage_pct=62.0, latency_ms=95.0, request_rate=85.0),
+                PodInfo(pod_name="eco-2", status="Running", ready=True, cpu_usage_pct=60.0, latency_ms=90.0, request_rate=85.0),
+            ]
+        }
+    )
+    rec_extreme_rps = agent.recommend(
+        conclusion=RCAConclusion(
+            result=RootCauseResult(cause="Traffic overload", confidence=0.90, severity="HIGH", evidence_status="CONFIRMED"),
+            evidence=["RPS 170/s, latency 95ms"],
+            cause_code="traffic_overload",
+            explanation="Extreme request flood even at low latency",
+        ),
+        kubernetes=k8s_2pods_rps,
+        historical=HistoricalContext(),
+        metrics=MetricPoint(cpu=61.0, ram=40.0, disk=12.0, latency=95.0, request_rate=170.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=2),
+    )
+    assert rec_extreme_rps.action == "SCALE_REPLICAS"
+    assert rec_extreme_rps.action_parameters.target_replicas == 4
+    assert "tăng nhanh +2 bản sao" in rec_extreme_rps.reason

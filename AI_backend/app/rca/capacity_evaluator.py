@@ -438,6 +438,9 @@ class TwoTierScalingEngine:
                 and (
                     (effective_latency_ms >= 600.0 and (effective_cpu_pct >= 65.0 or effective_total_rps >= 80.0))
                     or (effective_cpu_pct >= 88.0 and effective_latency_ms >= 450.0)
+                    or (effective_cpu_pct >= 86.0 and effective_total_rps >= 80.0)
+                    or effective_cpu_pct >= 92.0
+                    or effective_total_rps >= 160.0
                 )
             )
             step = 1

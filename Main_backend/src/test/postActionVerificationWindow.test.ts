@@ -555,4 +555,69 @@ describe('Post-action recovery verification window & pre-action sample filtering
     assert.strictEqual(finalizedCalls[0].verification.details.status, 'VERIFIED_HEALTHY');
     assert.strictEqual(finalizedCalls[0].verification.details.sample_count, 7);
   });
+
+  test('verifyPendingActionsFromSlidingWindow verifies and resolves healthy SCALE_REPLICAS at 45s without waiting for 12/12 batch', async () => {
+    const finalizedCalls: any[] = [];
+    const executedSql: string[] = [];
+    const completed45sAgoMs = Date.now() - 45_000;
+
+    mock.method(WorkloadModel, 'resolveK8sTarget', async (svc: string) => ({
+      targetName: svc,
+      workloadId: '46cc7435-0e81-41d5-866e-8d14b35581b5',
+      namespace: 'test-lab',
+      workloadType: 'Deployment',
+    }));
+    mock.method(HealingActionModel, 'finalizeRecoveryVerificationOutcome', async (id: string, verification: any) => {
+      finalizedCalls.push({ id, verification });
+      return { id };
+    });
+    mock.method(pool, 'query', async (sql: string) => {
+      if (typeof sql === 'string') {
+        executedSql.push(sql);
+        if (sql.includes("h.execution_status = 'RUNNING'") && sql.includes('LIMIT 1')) {
+          return { rows: [{ id: 'act-slide-1' }], rowCount: 1 } as any;
+        }
+        if (sql.includes('FROM deployments')) {
+          return { rows: [{ desired_replicas: 3, available_replicas: 3 }], rowCount: 1 } as any;
+        }
+        if (sql.includes('FROM healing_actions h') && sql.includes('AS effective_completed_at')) {
+          return {
+            rows: [
+              {
+                id: 'act-slide-1',
+                incident_id: 'inc-slide-1',
+                action_code: 'SCALE_REPLICAS',
+                action_result: { agent_status: 'COMPLETED', details: { rollout_settled: true } },
+                effective_completed_at: new Date(completed45sAgoMs).toISOString(),
+              },
+            ],
+            rowCount: 1,
+          } as any;
+        }
+      }
+      return { rows: [], rowCount: 0 } as any;
+    });
+
+    // 5 clean samples strictly after completedAt + 10s grace (elapsed = 45s >= 45s -> threshold 4 satisfied)
+    const firstPostMs = completed45sAgoMs + 10_000 + 5_000;
+    const slidingHealthy: ITelemetrySample[] = Array.from({ length: 12 }, (_, idx) => ({
+      cpu: idx < 7 ? 75 : 14,
+      ram: 34,
+      disk: 12,
+      request_rate: idx < 7 ? 90 : 12,
+      latency: idx < 7 ? 420 : 28,
+      http_5xx_rate: 0,
+      pod_restart_count: 0,
+      replica_count: idx < 7 ? 2 : 3,
+      time_bucket: new Date(firstPostMs + (idx - 7) * 5_000).toISOString(),
+    }));
+
+    await TelemetryPipelineService.verifyPendingActionsFromSlidingWindow('ecommerce-store-app', CLUSTER_ID, slidingHealthy, ORG_ID);
+
+    assert.strictEqual(finalizedCalls.length, 1);
+    assert.strictEqual(finalizedCalls[0].verification.verified, true);
+    assert.strictEqual(finalizedCalls[0].verification.details.status, 'VERIFIED_HEALTHY');
+    assert.strictEqual(finalizedCalls[0].verification.details.sample_count, 5);
+    assert.ok(executedSql.some((q) => q.includes("SET status = 'RESOLVED'")), 'Clean sliding verification should resolve open incident');
+  });
 });
