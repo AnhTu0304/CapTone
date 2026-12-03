@@ -6,19 +6,30 @@ import { request } from './apiClient';
 export const clusterService = {
   /**
    * Lấy danh sách các cụm Kubernetes theo Tổ chức (chỉ trả về cụm thuộc tổ chức đó)
-   * @param {string} orgId 
+   * @param {string} orgId
+   * @param {{ timeoutMs?: number, signal?: AbortSignal, throwOnError?: boolean }} [options]
    * @returns {Promise<Array>}
    */
-  async getClustersByOrg(orgId) {
+  async getClustersByOrg(orgId, options = {}) {
     if (!orgId) return [];
+    const { timeoutMs = 15000, signal, throwOnError = true } = options;
     try {
-      const res = await request(`/organizations/${orgId}/clusters`);
+      const res = await request(`/organizations/${orgId}/clusters`, {
+        timeoutMs,
+        signal,
+      });
       if (res?.success && Array.isArray(res.data)) {
         return res.data;
       }
-      return Array.isArray(res) ? res : [];
+      if (Array.isArray(res)) {
+        return res;
+      }
+      throw new Error(res?.message || 'Phản hồi danh sách cụm K8s không hợp lệ');
     } catch (err) {
       console.warn(`[clusterService] Không thể tải cụm của org ${orgId}:`, err.message);
+      if (throwOnError) {
+        throw err;
+      }
       return [];
     }
   },

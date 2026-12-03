@@ -252,9 +252,33 @@ export const createDefaultHeaders = (customHeaders = {}, endpoint = '') => {
  */
 export const request = async (endpoint, options = {}) => {
   const url = `${API_BASE_URL.replace(/\/$/, '')}/${endpoint.replace(/^\//, '')}`;
-  const { _retriedAfterRefresh, ...fetchRest } = options;
+  const { _retriedAfterRefresh, timeoutMs, ...fetchRest } = options;
 
-  const signal = fetchRest.signal || (currentSwitchAbortController ? currentSwitchAbortController.signal : undefined);
+  const externalSignal =
+    fetchRest.signal || (currentSwitchAbortController ? currentSwitchAbortController.signal : undefined);
+
+  let timeoutController = null;
+  let timeoutId = null;
+  let timedOut = false;
+  let onExternalAbort = null;
+  let signal = externalSignal;
+
+  if (typeof timeoutMs === 'number' && timeoutMs > 0 && typeof AbortController !== 'undefined') {
+    timeoutController = new AbortController();
+    signal = timeoutController.signal;
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        timeoutController.abort();
+      } else {
+        onExternalAbort = () => timeoutController.abort();
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      timeoutController.abort();
+    }, timeoutMs);
+  }
 
   const config = {
     credentials: 'include',
@@ -268,12 +292,23 @@ export const request = async (endpoint, options = {}) => {
     response = await fetch(url, config);
   } catch (fetchErr) {
     if (fetchErr && fetchErr.name === 'AbortError') {
+      if (timedOut) {
+        const timeoutError = new Error('Kết nối máy chủ quá thời gian chờ');
+        timeoutError.name = 'TimeoutError';
+        timeoutError.isTimeout = true;
+        throw timeoutError;
+      }
       const abortError = new Error('Yêu cầu đã bị hủy do chuyển đổi tổ chức');
       abortError.name = 'AbortError';
       abortError.isAborted = true;
       throw abortError;
     }
     throw fetchErr;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 
   if (!response.ok) {

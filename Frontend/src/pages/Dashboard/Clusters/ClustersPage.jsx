@@ -120,14 +120,15 @@ export const ClustersPage = ({ onNavigate }) => {
         // Chỉ tải chính xác các cụm K8s thuộc riêng tổ chức này trong Database
         const rawData = await clusterService.getClustersByOrg(activeOrgId);
         setRawClusters(rawData || []);
+        setError(null);
       } else {
         // Dữ liệu mẫu ban đầu cho mock organization
         setRawClusters([]);
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || err?.isAborted) return;
       console.warn('[ClustersPage] Lỗi kết nối API cụm K8s:', err);
-      setError(t('clusters.apiError'));
-      setRawClusters([]);
+      setError(err?.isTimeout ? t('clusters.apiTimeoutError') : t('clusters.apiError'));
     } finally {
       setIsLoading(false);
       setIsRefreshing(false);
@@ -359,6 +360,7 @@ export const ClustersPage = ({ onNavigate }) => {
         <div style={{
           display: 'flex',
           alignItems: 'center',
+          justifyContent: 'space-between',
           gap: '10px',
           padding: '12px 16px',
           backgroundColor: '#FFFBEB',
@@ -368,8 +370,28 @@ export const ClustersPage = ({ onNavigate }) => {
           fontSize: '0.8125rem',
           fontWeight: 500,
         }}>
-          <AlertCircle size={17} />
-          <span>{error}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <AlertCircle size={17} />
+            <span>{error}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => handleRefresh()}
+            disabled={isRefreshing}
+            style={{
+              padding: '5px 12px',
+              backgroundColor: '#FFFFFF',
+              border: '1px solid #F59E0B',
+              borderRadius: '8px',
+              color: '#B45309',
+              fontSize: '0.75rem',
+              fontWeight: 700,
+              cursor: isRefreshing ? 'wait' : 'pointer',
+              flexShrink: 0,
+            }}
+          >
+            {t('clusters.retry')}
+          </button>
         </div>
       )}
 
@@ -388,6 +410,55 @@ export const ClustersPage = ({ onNavigate }) => {
               <div style={{ height: '84px', backgroundColor: '#F8FAFC', borderRadius: '10px' }} />
             </div>
           ))}
+        </div>
+      ) : clusters.length === 0 && error ? (
+        /* Error State when first load failed (do not misreport 0 clusters in DB) */
+        <div className="dash-card" style={{
+          padding: '40px 24px',
+          textAlign: 'center',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          gap: '12px',
+          backgroundColor: '#FFFFFF',
+          borderRadius: '14px',
+          border: '1px solid #FDE68A',
+          boxShadow: '0 4px 16px rgba(15, 23, 42, 0.04)',
+        }}>
+          <div style={{
+            width: '54px',
+            height: '54px',
+            borderRadius: '14px',
+            backgroundColor: '#FFFBEB',
+            border: '1px solid #FDE68A',
+            color: '#D97706',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}>
+            <AlertCircle size={26} />
+          </div>
+          <h3 style={{ fontSize: '1.05rem', fontWeight: 800, margin: 0, color: '#0F172A' }}>
+            {error}
+          </h3>
+          <button
+            type="button"
+            onClick={() => fetchClusters()}
+            style={{
+              marginTop: '4px',
+              height: '36px',
+              padding: '0 18px',
+              backgroundColor: '#D97706',
+              color: '#FFFFFF',
+              border: '1px solid #D97706',
+              borderRadius: '10px',
+              fontWeight: 700,
+              fontSize: '0.8125rem',
+              cursor: 'pointer',
+            }}
+          >
+            {t('clusters.retry')}
+          </button>
         </div>
       ) : clusters.length === 0 ? (
         /* Empty State */

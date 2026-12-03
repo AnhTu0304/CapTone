@@ -93,6 +93,7 @@ export const DashboardProvider = ({ children, onNavigate }) => {
 
   const [envList, setEnvList] = useState([]);
   const [isLoadingEnvs, setIsLoadingEnvs] = useState(false);
+  const [envError, setEnvError] = useState(null);
 
   // Tự động tải danh sách Môi trường & Cụm K8s thực tế theo Tổ chức đang chọn
   const fetchOrgEnvironmentsAndClusters = useCallback(async (orgId) => {
@@ -100,10 +101,12 @@ export const DashboardProvider = ({ children, onNavigate }) => {
       setEnvList([]);
       setCurrentEnv(null);
       setIsAgentConnected(false);
+      setEnvError(null);
       return;
     }
     activeOrgFetchIdRef.current = orgId;
     setIsLoadingEnvs(true);
+    setEnvError(null);
     try {
       const clusters = await clusterService.getClustersByOrg(orgId);
       // Ngăn race-condition: nếu orgId không còn là yêu cầu mới nhất, bỏ qua
@@ -125,6 +128,7 @@ export const DashboardProvider = ({ children, onNavigate }) => {
           agentStatus: c.agent_status || 'PENDING',
         }));
         setEnvList(mapped);
+        setEnvError(null);
 
         const savedClusterId = localStorage.getItem('selfheal_active_cluster_id');
         let active = mapped.find((item) => item.id === savedClusterId);
@@ -140,6 +144,7 @@ export const DashboardProvider = ({ children, onNavigate }) => {
         }
       } else {
         // Tổ chức này không có Cụm K8s nào trong DB
+        setEnvError(null);
         setEnvList([]);
         setCurrentEnv(null);
         setIsAgentConnected(false);
@@ -148,16 +153,16 @@ export const DashboardProvider = ({ children, onNavigate }) => {
         localStorage.removeItem('selfheal_active_env_name');
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || err?.isAborted) return;
       console.warn('[DashboardContext] Lỗi tải môi trường & cụm của tổ chức:', err);
-      // Không xóa trắng currentEnv/isAgentConnected nếu lỗi mạng thoáng qua khi bấm Làm mới
-      // để tránh làm nhấp nháy trạng thái cụm và reset dịch vụ đang xem
+      // Không xóa trắng envList/currentEnv/isAgentConnected/localStorage khi lỗi mạng hoặc timeout
+      // để tránh làm nhấp nháy, mất danh sách cụm hoặc báo nhầm 0 cụm.
       if (activeOrgFetchIdRef.current === orgId) {
-        setCurrentEnv((prev) => {
-          if (prev?.id) return prev;
-          setEnvList([]);
-          setIsAgentConnected(false);
-          return null;
-        });
+        setEnvError(
+          err?.isTimeout
+            ? i18n.t('dashboard:header.loadClustersTimeout')
+            : (err?.message || i18n.t('dashboard:header.loadClustersFailed'))
+        );
       }
     } finally {
       if (activeOrgFetchIdRef.current === orgId) {
@@ -222,6 +227,7 @@ export const DashboardProvider = ({ children, onNavigate }) => {
     // NGAY LẬP TỨC: Xóa cụm K8s của tổ chức cũ để tránh rò rỉ dữ liệu hoặc hiển thị sai lệch
     setCurrentEnv(null);
     setEnvList([]);
+    setEnvError(null);
     setIsAgentConnected(false);
     localStorage.removeItem('selfheal_active_cluster_id');
     localStorage.removeItem('selfheal_active_cluster_name');
@@ -288,7 +294,7 @@ export const DashboardProvider = ({ children, onNavigate }) => {
         return;
       }
 
-      const res = await request('/organizations/me/list');
+      const res = await request('/organizations/me/list', { timeoutMs: 15000 });
       if (res && res.data) {
         const rawOrgs = Array.isArray(res.data) ? res.data : [];
 
@@ -346,12 +352,18 @@ export const DashboardProvider = ({ children, onNavigate }) => {
         }
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || err?.isAborted) return;
       console.warn('[DashboardContext] Lỗi tải danh sách tổ chức:', err);
       setOrgError(err.message || i18n.t('dashboard:context.loadOrgsError'));
-      setOrgList([]);
-      setCurrentOrg(null);
-      setCurrentEnv(null);
-      setEnvList([]);
+      if (err?.status === 401 || err?.status === 403) {
+        setOrgList([]);
+        setCurrentOrg(null);
+        setCurrentEnv(null);
+        setEnvList([]);
+      } else {
+        // Giữ nguyên tổ chức/cụm đã lưu tạm khi lỗi mạng thoáng qua
+        setCurrentOrg((prev) => prev || null);
+      }
     } finally {
       setIsLoadingOrgs(false);
     }
@@ -780,6 +792,7 @@ export const DashboardProvider = ({ children, onNavigate }) => {
         setCurrentEnv,
         envList,
         isLoadingEnvs,
+        envError,
         fetchOrgEnvironmentsAndClusters,
         refreshClusters: () => {
           if (currentOrg?.id) fetchOrgEnvironmentsAndClusters(currentOrg.id);

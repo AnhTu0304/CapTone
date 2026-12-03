@@ -627,6 +627,8 @@
     "orgDisplayFallback": "Doanh Nghiệp",
     "addBtn": "Đăng Ký Cụm Mới",
     "apiError": "Không thể kết nối đến máy chủ API Kubernetes.",
+    "apiTimeoutError": "Kết nối tải danh sách cụm quá thời gian chờ do mạng chậm hoặc chập chờn. Vui lòng thử lại.",
+    "retry": "Thử lại",
     "createError": "Lỗi đăng ký cụm: {{message}}",
     "cannotCreate": "Không thể tạo mới",
     "status": {

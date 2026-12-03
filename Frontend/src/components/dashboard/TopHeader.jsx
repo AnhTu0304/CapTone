@@ -40,6 +40,7 @@ export const TopHeader = ({ isFloatingCanvas = false, currentPath = '/dashboard'
     setCurrentEnv,
     envList,
     isLoadingEnvs,
+    envError,
     fetchOrgEnvironmentsAndClusters,
     setIsAgentConnected,
     triggerRefresh,
@@ -607,11 +608,17 @@ export const TopHeader = ({ isFloatingCanvas = false, currentPath = '/dashboard'
                   : currentEnv?.displayName || currentEnv?.name || ''
               }
             >
-              {isLoadingEnvs
+              {isLoadingEnvs && !currentEnv?.cluster && !currentEnv?.id
                 ? t('header.loadingClusters')
                 : currentEnv?.cluster
                 ? `${currentEnv.envName || 'Production'} / ${currentEnv.cluster}`
-                : currentEnv?.displayName || currentEnv?.name || (envList.length === 0 ? t('header.noK8sCluster') : t('header.chooseK8sCluster'))}
+                : currentEnv?.displayName ||
+                  currentEnv?.name ||
+                  (envList.length === 0
+                    ? envError
+                      ? t('header.clusterLoadErrorShort')
+                      : t('header.noK8sCluster')
+                    : t('header.chooseK8sCluster'))}
             </span>
             <span
               className="topheader-cluster-name topheader-cluster-mobile"
@@ -627,7 +634,7 @@ export const TopHeader = ({ isFloatingCanvas = false, currentPath = '/dashboard'
                   : currentEnv?.displayName || currentEnv?.name || ''
               }
             >
-              {isLoadingEnvs
+              {isLoadingEnvs && !currentEnv?.cluster && !currentEnv?.id
                 ? t('header.loading')
                 : currentEnv?.cluster || currentEnv?.name || (envList.length === 0 ? 'K8s' : t('header.chooseShort'))}
             </span>
@@ -723,7 +730,33 @@ export const TopHeader = ({ isFloatingCanvas = false, currentPath = '/dashboard'
                 </div>
               )}
 
-              {!isLoadingEnvs && envList.length === 0 && (
+              {!isLoadingEnvs && envList.length === 0 && envError && (
+                <div style={{ padding: '12px 10px', fontSize: '0.8125rem', color: '#B45309', textAlign: 'center' }}>
+                  <p style={{ margin: '0 0 8px 0' }}>{envError}</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (currentOrg?.id && fetchOrgEnvironmentsAndClusters) {
+                        fetchOrgEnvironmentsAndClusters(currentOrg.id);
+                      }
+                    }}
+                    style={{
+                      padding: '4px 10px',
+                      fontSize: '0.75rem',
+                      fontWeight: 600,
+                      backgroundColor: '#FFFBEB',
+                      color: '#B45309',
+                      border: '1px solid #FDE68A',
+                      borderRadius: '4px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {t('header.reloadClusterList')}
+                  </button>
+                </div>
+              )}
+
+              {!isLoadingEnvs && envList.length === 0 && !envError && (
                 <div style={{ padding: '12px 10px', fontSize: '0.8125rem', color: 'var(--dash-text-muted)', textAlign: 'center' }}>
                   <p style={{ margin: '0 0 8px 0' }}>{t('header.emptyOrgClusters')}</p>
                   <button
@@ -746,6 +779,12 @@ export const TopHeader = ({ isFloatingCanvas = false, currentPath = '/dashboard'
                   >
                     {t('header.reloadClusterList')}
                   </button>
+                </div>
+              )}
+
+              {envList.length > 0 && envError && (
+                <div style={{ padding: '6px 10px', marginBottom: '4px', fontSize: '0.72rem', color: '#B45309', backgroundColor: '#FFFBEB', borderRadius: '6px' }}>
+                  {t('header.clustersRefreshWarning')}
                 </div>
               )}
 

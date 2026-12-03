@@ -627,6 +627,8 @@
     "orgDisplayFallback": "Organization",
     "addBtn": "Register New Cluster",
     "apiError": "Unable to connect to the Kubernetes API server.",
+    "apiTimeoutError": "Loading clusters timed out due to slow or unstable network. Please retry.",
+    "retry": "Retry",
     "createError": "Cluster registration error: {{message}}",
     "cannotCreate": "Unable to create cluster",
     "status": {
