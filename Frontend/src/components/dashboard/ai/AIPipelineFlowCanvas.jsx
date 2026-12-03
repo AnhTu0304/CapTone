@@ -1239,6 +1239,14 @@ export const AIPipelineFlowCanvas = ({
   const live5xxVal = parseFloat(liveMetrics.http_5xx_rate?.latest) || 0;
   const liveRestartsVal = parseFloat(liveMetrics.pod_restart_count?.latest) || 0;
 
+  const hasActiveOomSignal = Boolean(
+    isAgentConnected &&
+      ((!isDbCacheService && liveRamVal > 85) ||
+        (openServiceIncidentsCount > 0 &&
+          latestIncCauseText.includes('oom') &&
+          (liveRestartsVal > 0 || liveLatVal > 350 || live5xxVal > 5)))
+  );
+
   const ruleEngineChecks = [
     {
       id: 'R1',
@@ -1264,9 +1272,7 @@ export const AIPipelineFlowCanvas = ({
       name: isDbCacheService ? t('pipeline.rules.R3NameDb') : t('pipeline.rules.R3Name'),
       cond: isDbCacheService ? t('pipeline.rules.R3CondDb') : t('pipeline.rules.R3Cond'),
       value: `${liveRamVal.toFixed(1)}%`,
-      triggered:
-        isAgentConnected &&
-        (latestIncCauseText.includes('oom') || (!isDbCacheService && liveRamVal > 85)),
+      triggered: hasActiveOomSignal,
     },
     {
       id: 'R4',
@@ -1583,8 +1589,8 @@ export const AIPipelineFlowCanvas = ({
             : t('pipeline.inspector.ruleR3Summary', { service: selectedService }),
           rows: [
             { label: t('pipeline.inspector.ruleR3RamNow'), value: `${liveRamVal.toFixed(1)}% ${isDbCacheService ? t('pipeline.inspector.ruleR3RamDbHint') : t('pipeline.inspector.ruleR3RamThresholdHint')}`, highlight: !isDbCacheService && liveRamVal > 85 },
-            { label: t('pipeline.inspector.ruleR3OomLabel'), value: latestIncCauseText.includes('oom') ? t('pipeline.inspector.ruleR3OomFound') : t('pipeline.inspector.ruleR3OomSafe'), highlight: latestIncCauseText.includes('oom') },
-            { label: t('pipeline.inspector.ruleR3StatusLabel'), value: isDbCacheService && !latestIncCauseText.includes('oom') ? t('pipeline.inspector.ruleR3StatusDbSafe') : 'MEMORY_PRESSURE' },
+            { label: t('pipeline.inspector.ruleR3OomLabel'), value: hasActiveOomSignal && latestIncCauseText.includes('oom') ? t('pipeline.inspector.ruleR3OomFound') : t('pipeline.inspector.ruleR3OomSafe'), highlight: Boolean(hasActiveOomSignal && latestIncCauseText.includes('oom')) },
+            { label: t('pipeline.inspector.ruleR3StatusLabel'), value: isDbCacheService && !hasActiveOomSignal ? t('pipeline.inspector.ruleR3StatusDbSafe') : hasActiveOomSignal ? 'MEMORY_PRESSURE' : t('pipeline.inspector.ruleSafe') },
           ],
           nextStep: isDbCacheService
             ? t('pipeline.inspector.ruleR3NextDb')

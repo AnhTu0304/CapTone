@@ -32,6 +32,10 @@ export class TelemetryPipelineService {
   private static isEvaluatingAiByService: Record<string, boolean> = {};
   private static lastSlidingVerifyCheckMs: Record<string, number> = {};
   private static lastFastTriggerAtMs: Record<string, number> = {};
+  private static sustainedCleanBatchesByService: Record<
+    string,
+    { count: number; firstBatchStartMs: number; lastBatchEndMs: number }
+  > = {};
 
   private static buildLockKey(serviceId: string, organizationId: string, clusterId: string): string {
     return `${organizationId.trim().toLowerCase()}:${clusterId.trim()}:${serviceId.trim()}`;
@@ -47,6 +51,7 @@ export class TelemetryPipelineService {
           delete this.isEvaluatingAiByService[key];
           delete this.lastSlidingVerifyCheckMs[key];
           delete this.lastFastTriggerAtMs[key];
+          delete this.sustainedCleanBatchesByService[key];
         }
       }
     }
@@ -511,6 +516,9 @@ export class TelemetryPipelineService {
         });
 
         // Nếu phát hiện nguy cơ cao -> Kích hoạt RCA & đề xuất khắc phục
+        if (result.rca_triggered || (result.rule_evaluation?.anomalies?.length ?? 0) > 0) {
+          delete TelemetryPipelineService.sustainedCleanBatchesByService[lockKey];
+        }
         if (result.rca_triggered && result.rca_diagnosis) {
           console.log(`🎯 [TelemetryPipeline] RCA DIAGNOSIS on '${serviceId}': ${result.rca_diagnosis.root_cause.cause}`);
 
@@ -696,8 +704,14 @@ export class TelemetryPipelineService {
           rowHealthy = filteredEval.healthy;
         }
 
-        // Never stamp a premature failure before 45s
-        if (!rowHealthy && elapsedMs < 45_000) {
+        const hasCleanTail =
+          evalSeq.length >= 4 &&
+          RecoveryVerificationService.hasRecoveringHealthyTail(evalSeq, {
+            isDatabaseWorkload: isDbCacheTarget,
+          });
+
+        // Never stamp a premature failure before 45s, or before 105s when trailing samples already recovered cleanly
+        if (!rowHealthy && (elapsedMs < 45_000 || (hasCleanTail && elapsedMs < 105_000))) {
           continue;
         }
       }
@@ -896,6 +910,116 @@ export class TelemetryPipelineService {
     });
   }
 
+  private static buildAutoResolveQuery(params: {
+    targetAliasesLower: string[];
+    validTargetWorkloadId: string | null;
+    serviceId: string;
+    scopedOrgId: string;
+    clusterId?: string | null;
+    sustainedSinceIso?: string | null;
+  }): { sql: string; values: any[] } {
+    const {
+      targetAliasesLower,
+      validTargetWorkloadId,
+      serviceId,
+      scopedOrgId,
+      clusterId,
+      sustainedSinceIso,
+    } = params;
+
+    const values: any[] = [
+      targetAliasesLower,
+      validTargetWorkloadId,
+      serviceId,
+      scopedOrgId,
+      clusterId || null,
+    ];
+    if (sustainedSinceIso) {
+      values.push(sustainedSinceIso);
+    }
+
+    const freshnessGuard = sustainedSinceIso
+      ? `COALESCE(i.last_occurred_at, i.detected_at, i.created_at) <= $6::timestamptz`
+      : `COALESCE(i.last_occurred_at, i.detected_at, i.created_at) <= NOW() - interval '45 seconds'`;
+    const failGuard = sustainedSinceIso
+      ? `(
+           (
+             ha_fail.execution_status = 'FAILED'
+             AND COALESCE(ha_fail.completed_at, ha_fail.started_at, ha_fail.created_at) > $6::timestamptz
+           )
+           OR EXISTS (
+             SELECT 1 FROM recovery_verifications rv_fail
+             WHERE rv_fail.healing_action_id = ha_fail.id
+               AND rv_fail.verification_result = false
+               AND COALESCE(rv_fail.verified_at, ha_fail.completed_at, ha_fail.created_at) > $6::timestamptz
+           )
+         )`
+      : `(
+           (
+             ha_fail.execution_status = 'FAILED'
+             AND COALESCE(ha_fail.completed_at, ha_fail.started_at, ha_fail.created_at) >= NOW() - interval '15 minutes'
+           )
+           OR EXISTS (
+             SELECT 1 FROM recovery_verifications rv_fail
+             WHERE rv_fail.healing_action_id = ha_fail.id
+               AND rv_fail.verification_result = false
+               AND COALESCE(rv_fail.verified_at, ha_fail.completed_at, ha_fail.created_at) >= NOW() - interval '15 minutes'
+           )
+         )`;
+
+    const sql = `UPDATE incidents i
+         SET status = 'RESOLVED',
+             resolved_at = COALESCE(i.resolved_at, NOW()),
+             updated_at = NOW()
+         WHERE i.status IN ('OPEN', 'INVESTIGATING')
+           AND i.organization_id = $4::uuid
+           AND ($5::text IS NULL OR i.cluster_id IS NULL OR i.cluster_id = $5)
+           AND ${freshnessGuard}
+           AND (
+             LOWER(COALESCE(i.target_name, '')) = ANY($1)
+             OR LOWER(COALESCE(i.target_id, '')) = ANY($1)
+             OR ($2::text IS NOT NULL AND i.target_id = $2)
+             OR ($3::text IS NOT NULL AND (i.title ILIKE '% on ' || $3 OR i.title ILIKE '% trên ' || $3))
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM healing_actions ha
+             WHERE ha.incident_id = i.id
+               AND ha.execution_status IN ('PENDING', 'RUNNING')
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM healing_actions ha
+             WHERE ha.incident_id = i.id
+               AND ha.execution_status::text IN ('COMPLETED', 'SUCCEEDED')
+               AND ha.completed_at > NOW() - interval '30 seconds'
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM healing_actions ha_unv
+             WHERE ha_unv.incident_id = i.id
+               AND ha_unv.execution_status::text IN ('COMPLETED', 'SUCCEEDED')
+               AND ha_unv.completed_at >= NOW() - interval '60 minutes'
+               AND NOT EXISTS (
+                 SELECT 1 FROM recovery_verifications rv_unv
+                 WHERE rv_unv.healing_action_id = ha_unv.id
+               )
+           )
+           -- Giữ rào chắn trong 15 phút sau hành động/hậu kiểm thất bại để ngăn đóng non,
+           -- nhưng cho phép tự đóng sau >= 3 chu kỳ 12/12 liên tiếp sạch hoàn toàn sau mốc lỗi
+           AND NOT EXISTS (
+             SELECT 1 FROM healing_actions ha_fail
+             WHERE ha_fail.incident_id = i.id
+               AND ${failGuard}
+               AND NOT EXISTS (
+                 SELECT 1 FROM healing_actions ha_win
+                 WHERE ha_win.incident_id = i.id
+                   AND ha_win.completed_at > ha_fail.completed_at
+                   AND ha_win.execution_status::text IN ('COMPLETED', 'SUCCEEDED')
+               )
+           )
+         RETURNING i.id, i.title, i.target_name;`;
+
+    return { sql, values };
+  }
+
   /**
    * Auto-resolve open incidents for a service when a full 12-point (60s) fresh telemetry batch
    * verifies that both Rule Engine and GRU find zero anomalies (service has genuinely recovered).
@@ -937,75 +1061,75 @@ export class TelemetryPipelineService {
       });
 
       // 1b. Historical integrity: Past failed verifications are preserved.
+      const baseResolveQ = this.buildAutoResolveQuery({
+        targetAliasesLower,
+        validTargetWorkloadId,
+        serviceId,
+        scopedOrgId,
+        clusterId,
+      });
+      const updRes = await pool.query(baseResolveQ.sql, baseResolveQ.values);
 
-      const updRes = await pool.query(
-        `UPDATE incidents i
-         SET status = 'RESOLVED',
-             resolved_at = COALESCE(i.resolved_at, NOW()),
-             updated_at = NOW()
-         WHERE i.status IN ('OPEN', 'INVESTIGATING')
-           AND i.organization_id = $4::uuid
-           AND ($5::text IS NULL OR i.cluster_id IS NULL OR i.cluster_id = $5)
-           AND COALESCE(i.last_occurred_at, i.detected_at, i.created_at) <= NOW() - interval '45 seconds'
-           AND (
-             LOWER(COALESCE(i.target_name, '')) = ANY($1)
-             OR LOWER(COALESCE(i.target_id, '')) = ANY($1)
-             OR ($2::text IS NOT NULL AND i.target_id = $2)
-             OR ($3::text IS NOT NULL AND (i.title ILIKE '% on ' || $3 OR i.title ILIKE '% trên ' || $3))
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM healing_actions ha
-             WHERE ha.incident_id = i.id
-               AND ha.execution_status IN ('PENDING', 'RUNNING')
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM healing_actions ha
-             WHERE ha.incident_id = i.id
-               AND ha.execution_status::text IN ('COMPLETED', 'SUCCEEDED')
-               AND ha.completed_at > NOW() - interval '30 seconds'
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM healing_actions ha_unv
-             WHERE ha_unv.incident_id = i.id
-               AND ha_unv.execution_status::text IN ('COMPLETED', 'SUCCEEDED')
-               AND ha_unv.completed_at >= NOW() - interval '60 minutes'
-               AND NOT EXISTS (
-                 SELECT 1 FROM recovery_verifications rv_unv
-                 WHERE rv_unv.healing_action_id = ha_unv.id
-               )
-           )
-           -- Giữ rào chắn trong 15 phút sau hành động/hậu kiểm thất bại để ngăn đóng non,
-           -- nhưng cho phép tự đóng sau khi dịch vụ đã thực sự phục hồi qua chu kỳ 12/12 sạch khi Circuit Breaker (NO_ACTION) đang ngắt hành động mới
-           AND NOT EXISTS (
-             SELECT 1 FROM healing_actions ha_fail
-             WHERE ha_fail.incident_id = i.id
-               AND (
-                 (
-                   ha_fail.execution_status = 'FAILED'
-                   AND COALESCE(ha_fail.completed_at, ha_fail.started_at, ha_fail.created_at) >= NOW() - interval '15 minutes'
-                 )
-                 OR EXISTS (
-                   SELECT 1 FROM recovery_verifications rv_fail
-                   WHERE rv_fail.healing_action_id = ha_fail.id
-                     AND rv_fail.verification_result = false
-                     AND COALESCE(rv_fail.verified_at, ha_fail.completed_at, ha_fail.created_at) >= NOW() - interval '15 minutes'
-                 )
-               )
-               AND NOT EXISTS (
-                 SELECT 1 FROM healing_actions ha_win
-                 WHERE ha_win.incident_id = i.id
-                   AND ha_win.completed_at > ha_fail.completed_at
-                   AND ha_win.execution_status::text IN ('COMPLETED', 'SUCCEEDED')
-               )
-           )
-         RETURNING i.id, i.title, i.target_name;`,
-        [targetAliasesLower, validTargetWorkloadId, serviceId, scopedOrgId, clusterId || null]
-      );
+      let resolvedRows = updRes.rows;
+      let resolvedCount = updRes.rowCount || 0;
 
-      if ((updRes.rowCount || 0) > 0) {
-        const resolvedIds = updRes.rows.map((r: any) => r.id);
+      // Track sustained post-failure full 12-point clean batches so recovered incidents don't stay locked
+      // for the full 15-minute cooldown once >= 3 consecutive clean batches (~3m) pass strictly after failure.
+      const seq = Array.isArray(providedSequence) ? providedSequence : [];
+      const streakKey = this.buildLockKey(serviceId, scopedOrgId, clusterId || 'default');
+      const seqTsCheck = RecoveryVerificationService.validateTimestampSequence(seq);
+      const isDbCacheTarget =
+        isDatabaseCacheWorkload(canonicalTargetName) || isDatabaseCacheWorkload(serviceId);
+      const seqEval =
+        seq.length >= 12
+          ? RecoveryVerificationService.evaluateSequenceRecovery(seq, {
+              isDatabaseWorkload: isDbCacheTarget,
+              baselineRestartCount: Number(seq[0]?.pod_restart_count ?? 0),
+            })
+          : { healthy: false };
+
+      if (!seqEval.healthy) {
+        delete this.sustainedCleanBatchesByService[streakKey];
+      } else if (resolvedCount === 0 && seqTsCheck.valid && seqTsCheck.firstSampleAt && seqTsCheck.lastSampleAt) {
+        const firstMs = seqTsCheck.firstSampleAt.getTime();
+        const lastMs = seqTsCheck.lastSampleAt.getTime();
+        const prevStreak = this.sustainedCleanBatchesByService[streakKey];
+        if (!prevStreak) {
+          this.sustainedCleanBatchesByService[streakKey] = {
+            count: 1,
+            firstBatchStartMs: firstMs,
+            lastBatchEndMs: lastMs,
+          };
+        } else if (firstMs > prevStreak.lastBatchEndMs) {
+          prevStreak.count += 1;
+          prevStreak.lastBatchEndMs = lastMs;
+        }
+
+        const curStreak = this.sustainedCleanBatchesByService[streakKey];
+        if (curStreak && curStreak.count >= 3) {
+          const sustainedQ = this.buildAutoResolveQuery({
+            targetAliasesLower,
+            validTargetWorkloadId,
+            serviceId,
+            scopedOrgId,
+            clusterId,
+            sustainedSinceIso: new Date(curStreak.firstBatchStartMs).toISOString(),
+          });
+          const sustainedUpdRes = await pool.query(sustainedQ.sql, sustainedQ.values);
+          if ((sustainedUpdRes.rowCount || 0) > 0) {
+            resolvedRows = sustainedUpdRes.rows;
+            resolvedCount = sustainedUpdRes.rowCount || 0;
+            delete this.sustainedCleanBatchesByService[streakKey];
+          }
+        }
+      } else if (resolvedCount > 0) {
+        delete this.sustainedCleanBatchesByService[streakKey];
+      }
+
+      if (resolvedCount > 0) {
+        const resolvedIds = resolvedRows.map((r: any) => r.id);
         console.log(
-          `✅ [AutoResolve] Service '${serviceId}' verified HEALTHY after 12-point batch check. Auto-resolved ${updRes.rowCount} open incident(s): [${resolvedIds.join(', ')}]`
+          `✅ [AutoResolve] Service '${serviceId}' verified HEALTHY after 12-point batch check. Auto-resolved ${resolvedCount} open incident(s): [${resolvedIds.join(', ')}]`
         );
         await pool
           .query(

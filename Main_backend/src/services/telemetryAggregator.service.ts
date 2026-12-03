@@ -461,10 +461,18 @@ export class TelemetryAggregatorService {
           );
           const contFinishedAtStr = terminatedContainer?.finished_at || terminatedContainer?.last_finished_at;
           const contFinishedAtMs = contFinishedAtStr ? new Date(contFinishedAtStr).getTime() : 0;
+          const isSteadyHealthyAfterRestart =
+            isHealthyPod &&
+            !podIssueActive &&
+            Number(latestMetrics?.ram ?? 0) <= 85 &&
+            Number(latestMetrics?.http_5xx_rate ?? 0) <= 5;
+          // Once all live pods are back Running/Ready with safe RAM/5xx, keep historical
+          // last_terminated_reason active for 2m instead of 10m to prevent zombie OOM re-triggers.
+          const terminationLookbackMs = isSteadyHealthyAfterRestart ? 2 * 60 * 1000 : 10 * 60 * 1000;
           const isFreshContTermination =
             Boolean(terminatedContainer) &&
             (!contFinishedAtMs ||
-              (Date.now() - contFinishedAtMs <= 10 * 60 * 1000 &&
+              (Date.now() - contFinishedAtMs <= terminationLookbackMs &&
                 (!settlingCutoff || contFinishedAtMs > settlingCutoff.getTime())));
 
           let termination: any = undefined;

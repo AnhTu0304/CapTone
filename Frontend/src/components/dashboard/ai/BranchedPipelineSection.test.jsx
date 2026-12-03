@@ -863,4 +863,77 @@ describe('Diagram 2 Branched Pipeline Architecture (Full 01->03 + 4 Agents -> 16
     );
     expect(screen.getByText(/1\/6 Luật Vi Phạm/i)).toBeInTheDocument();
   });
+
+  test('Rule R3 stays calm/green once RAM <= 85% and restarts/errors clear, even while OOM incident is still OPEN', () => {
+    const buildSummaries = ({ ram, restarts = '0', latency = '13.0', err5xx = '0.0' }) => [
+      { key: 'cpu', latest: '0.4', avg: '0.4', max: '0.8' },
+      { key: 'ram', latest: String(ram), avg: String(ram), max: String(ram) },
+      { key: 'disk', latest: '12.0', avg: '12.0', max: '12.0' },
+      { key: 'latency', latest: String(latency), avg: String(latency), max: String(latency) },
+      { key: 'request_rate', latest: '0.4', avg: '0.4', max: '0.6' },
+      { key: 'http_5xx_rate', latest: String(err5xx), avg: String(err5xx), max: String(err5xx) },
+      { key: 'pod_restart_count', latest: String(restarts), avg: String(restarts), max: String(restarts) },
+      { key: 'replica_count', latest: '2', avg: '2', max: '2' },
+    ];
+    const openOomContext = {
+      openServiceIncidentsCount: 1,
+      totalServiceIncidentsCount: 1,
+      isCircuitBreakerTripped: true,
+      latestIncident: {
+        id: 'inc-oom-open',
+        root_cause: 'Tràn bộ nhớ RAM (OOMKilled exitCode 137)',
+        severity: 'CRITICAL',
+        status: 'OPEN',
+        title: 'Tràn bộ nhớ RAM (OOMKilled exitCode 137) on testagent4-store-app',
+      },
+      latestRecommendation: { action: 'RESTART_POD', reasoning: 'OOMKilled exitCode 137' },
+      recoveryStats: { totalActions: 1, succeededCount: 0, failedCount: 1, runningCount: 0, verifyingCount: 0, successRate: 0 },
+      actionTimeline: [],
+    };
+
+    // Case 1: Active OOM restart stress (restarts=1) -> R3 MUST trigger
+    const { rerender } = render(
+      <AIPipelineFlowCanvas
+        selectedService="testagent4-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={2}
+        seriesSummaries={buildSummaries({ ram: '45.2', restarts: '1' })}
+        pipelineContext={openOomContext}
+      />
+    );
+    expect(screen.getByText(/1\/6 Luật Vi Phạm/i)).toBeInTheDocument();
+
+    // Case 2: Live telemetry calm (RAM 46.5% <= 85%, restarts=0, lat=13ms, 5xx=0%) while incident still OPEN -> R3 turns safe!
+    rerender(
+      <AIPipelineFlowCanvas
+        selectedService="testagent4-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={2}
+        seriesSummaries={buildSummaries({ ram: '46.5', restarts: '0', latency: '13.0', err5xx: '0.0' })}
+        pipelineContext={openOomContext}
+      />
+    );
+    expect(screen.getByText(/0\/6 Luật Vi Phạm \(An toàn\)/i)).toBeInTheDocument();
+
+    // Case 3: Real RAM spike (89.5% > 85%) -> R3 triggers even with 0 restarts
+    rerender(
+      <AIPipelineFlowCanvas
+        selectedService="testagent4-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={2}
+        seriesSummaries={buildSummaries({ ram: '89.5', restarts: '0' })}
+        pipelineContext={openOomContext}
+      />
+    );
+    expect(screen.getByText(/1\/6 Luật Vi Phạm/i)).toBeInTheDocument();
+  });
 });

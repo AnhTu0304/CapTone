@@ -701,6 +701,14 @@ export class AiService {
           const metricParts = verificationCheck.violations;
           const telemetrySnapshot = `CPU: ${cpuVal}%, RAM: ${ramVal}%, Restart: ${restartCount}`;
           const isHealthy = verificationCheck.healthy;
+          const hasCleanTail =
+            evalSeq.length >= 4 &&
+            RecoveryVerificationService.hasRecoveringHealthyTail(evalSeq as any[], {
+              isDatabaseWorkload: isDbCacheTarget && !hasOomSignal,
+            });
+          if (!isHealthy && hasCleanTail && actualDurationMs < 115_000) {
+            continue;
+          }
 
           if (unv.execution_status === 'RUNNING') {
             const verMsg = isHealthy

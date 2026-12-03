@@ -435,6 +435,28 @@ export class RecoveryVerificationService {
   }
 
   /**
+   * Returns true when a sequence has not yet passed end-to-end (due to early settling spikes)
+   * while its trailing stabilization window has already returned to 100% healthy telemetry.
+   * Used to defer premature VERIFICATION_FAILED stamps during multi-replica drain/restart settling.
+   */
+  public static hasRecoveringHealthyTail(
+    samples: ITelemetrySample[],
+    options?: { isDatabaseWorkload?: boolean; tailSamples?: number }
+  ): boolean {
+    const seq = Array.isArray(samples) ? samples : [];
+    const tailCount = Math.max(3, Number(options?.tailSamples ?? 3));
+    if (seq.length < tailCount + 1) {
+      return false;
+    }
+    const tail = seq.slice(-tailCount);
+    const tailEval = this.evaluateSequenceRecovery(tail, {
+      isDatabaseWorkload: options?.isDatabaseWorkload,
+      baselineRestartCount: Number(tail[0]?.pod_restart_count ?? 0),
+    });
+    return tailEval.healthy;
+  }
+
+  /**
    * Core Adaptive Recovery Verification Engine:
    * Progressive multi-stage verification (3 -> 6 -> 12 samples)
    */

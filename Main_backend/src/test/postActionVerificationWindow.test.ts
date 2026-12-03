@@ -775,4 +775,141 @@ describe('Post-action recovery verification window & pre-action sample filtering
     });
     assert.strictEqual(activeLoadLatency.healthy, false);
   });
+
+  test('autoResolveIfRecovered defers instead of false-failing at 46s when trailing samples already recovered from 100% RAM', async () => {
+    const finalizedCalls: any[] = [];
+    const executedSql: string[] = [];
+    const completed46sAgoMs = Date.now() - 46_000;
+
+    mock.method(WorkloadModel, 'resolveK8sTarget', async (svc: string) => ({
+      targetName: svc,
+      workloadId: '46cc7435-0e81-41d5-866e-8d14b35581b5',
+      namespace: 'test-lab',
+      workloadType: 'Deployment',
+    }));
+    mock.method(HealingActionModel, 'finalizeRecoveryVerificationOutcome', async (id: string, verification: any) => {
+      finalizedCalls.push({ id, verification });
+      return { id };
+    });
+    mock.method(pool, 'connect', async () => ({
+      query: async () => ({ rows: [], rowCount: 0 }),
+      release: () => {},
+    }));
+    mock.method(pool, 'query', async (sql: string) => {
+      if (typeof sql === 'string') {
+        executedSql.push(sql);
+        if (sql.includes('FROM healing_actions h') && sql.includes('AS effective_completed_at')) {
+          return {
+            rows: [
+              {
+                id: 'act-replace-oom-1',
+                incident_id: 'inc-replace-oom-1',
+                action_code: 'REPLACE_POD',
+                action_result: { agent_status: 'COMPLETED', details: { rollout_settled: true } },
+                effective_completed_at: new Date(completed46sAgoMs).toISOString(),
+              },
+            ],
+            rowCount: 1,
+          } as any;
+        }
+      }
+      return { rows: [], rowCount: 0 } as any;
+    });
+
+    // 6 post-cutoff samples: first 3 draining sibling pod RAM 100%, last 3 already clean at 45.38%
+    const firstPostMs = completed46sAgoMs + 10_000 + 4_000;
+    const settlingTailBatch: ITelemetrySample[] = Array.from({ length: 12 }, (_, idx) => {
+      const sampleMs = firstPostMs + (idx - 6) * 5_000;
+      const isTailClean = idx >= 9;
+      return {
+        cpu: isTailClean ? 5.85 : 28.9,
+        ram: isTailClean ? 45.38 : 100,
+        disk: 12,
+        request_rate: 0.4,
+        latency: isTailClean ? 4.3 : 46.3,
+        http_5xx_rate: 0,
+        pod_restart_count: 1,
+        replica_count: 2,
+        time_bucket: new Date(sampleMs).toISOString(),
+      };
+    });
+
+    await TelemetryPipelineService.autoResolveIfRecovered('testagent4-store-app', CLUSTER_ID, settlingTailBatch, ORG_ID);
+    assert.strictEqual(
+      finalizedCalls.length,
+      0,
+      'Must defer rather than stamp VERIFICATION_FAILED when trailing 3 samples have already stabilized cleanly'
+    );
+
+    // Next batch arrives with 6 clean post-settling samples -> PASSES VERIFIED_HEALTHY and closes incident
+    const settledBatch: ITelemetrySample[] = Array.from({ length: 12 }, (_, idx) => ({
+      cpu: 4.5,
+      ram: 45.2,
+      disk: 12,
+      request_rate: 0.4,
+      latency: 6.2,
+      http_5xx_rate: 0,
+      pod_restart_count: 1,
+      replica_count: 2,
+      time_bucket: new Date(firstPostMs + (idx + 6) * 5_000).toISOString(),
+    }));
+    await TelemetryPipelineService.autoResolveIfRecovered('testagent4-store-app', CLUSTER_ID, settledBatch, ORG_ID);
+    assert.strictEqual(finalizedCalls.length, 1);
+    assert.strictEqual(finalizedCalls[0].verification.verified, true);
+    assert.ok(executedSql.some((q) => q.includes("SET status = 'RESOLVED'")));
+  });
+
+  test('autoResolveIfRecovered unlocks failure cooldown after 3 consecutive sustained clean 12-point batches post-failure', async () => {
+    const executedParams: any[] = [];
+    const baseMs = Date.now() + 60_000; // Distinct forward non-overlapping batches
+    mock.method(WorkloadModel, 'resolveK8sTarget', async (svc: string) => ({
+      targetName: svc,
+      workloadId: null,
+      namespace: 'test-lab',
+      workloadType: 'Deployment',
+    }));
+    mock.method(pool, 'connect', async () => ({
+      query: async () => ({ rows: [], rowCount: 0 }),
+      release: () => {},
+    }));
+    mock.method(pool, 'query', async (sql: string, values?: any[]) => {
+      if (typeof sql === 'string' && sql.includes('UPDATE incidents i') && sql.includes("SET status = 'RESOLVED'")) {
+        const isSustainedCall = Array.isArray(values) && values.length === 6;
+        executedParams.push({ isSustainedCall, values });
+        if (isSustainedCall) {
+          return {
+            rows: [{ id: 'inc-sustained-unlock', title: 'Tràn RAM on testagent4-store-app', target_name: 'testagent4-store-app' }],
+            rowCount: 1,
+          } as any;
+        }
+        // Simulate 15m failure cooldown still blocking the default single-batch query
+        return { rows: [], rowCount: 0 } as any;
+      }
+      return { rows: [], rowCount: 0 } as any;
+    });
+
+    const mkCleanBatch = (offsetBatchIdx: number): ITelemetrySample[] =>
+      Array.from({ length: 12 }, (_, idx) => ({
+        cpu: 3.2,
+        ram: 45.1,
+        disk: 12,
+        request_rate: 0.4,
+        latency: 5.0,
+        http_5xx_rate: 0,
+        pod_restart_count: 0,
+        replica_count: 2,
+        time_bucket: new Date(baseMs + offsetBatchIdx * 65_000 + idx * 5_000).toISOString(),
+      }));
+
+    // Batch 1 & 2 stay locked by 15m guard
+    await TelemetryPipelineService.autoResolveIfRecovered('sustained-svc-test', CLUSTER_ID, mkCleanBatch(0), ORG_ID);
+    await TelemetryPipelineService.autoResolveIfRecovered('sustained-svc-test', CLUSTER_ID, mkCleanBatch(1), ORG_ID);
+    assert.strictEqual(executedParams.some((c) => c.isSustainedCall), false);
+
+    // Batch 3 (~3m sustained unbroken recovery) triggers sustained unlock query using batch #1 start timestamp
+    await TelemetryPipelineService.autoResolveIfRecovered('sustained-svc-test', CLUSTER_ID, mkCleanBatch(2), ORG_ID);
+    const sustainedCalls = executedParams.filter((c) => c.isSustainedCall);
+    assert.strictEqual(sustainedCalls.length, 1);
+    assert.strictEqual(sustainedCalls[0].values[5], new Date(baseMs).toISOString());
+  });
 });
