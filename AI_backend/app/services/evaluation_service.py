@@ -47,12 +47,28 @@ def evaluate_checkpoint_file(
     model_config = ModelConfig(**checkpoint["model_config"])
     model = build_risk_model(checkpoint)
     model.eval()
-    model.eval()
 
     total_params = sum(p.numel() for p in model.parameters())
     feature_names = list(checkpoint["feature_names"])
     risk_names = list(checkpoint["risk_names"])
-    threshold = float(checkpoint.get("risk_threshold", 0.79))
+    default_threshold = float(checkpoint.get("risk_threshold", 0.79))
+    if not 0.0 <= default_threshold <= 1.0:
+        raise ValueError("Checkpoint risk_threshold must be between 0 and 1")
+
+    raw_per_risk = checkpoint.get("per_risk_thresholds")
+    per_risk_thresholds: dict[str, float] = {}
+    threshold_vec: list[float] = []
+    for risk in risk_names:
+        val = (
+            float(raw_per_risk[risk])
+            if isinstance(raw_per_risk, dict) and risk in raw_per_risk
+            else default_threshold
+        )
+        if not 0.0 <= val <= 1.0:
+            raise ValueError("Checkpoint per-risk thresholds must be between 0 and 1")
+        per_risk_thresholds[risk] = round(val, 4)
+        threshold_vec.append(val)
+    threshold_arr = np.asarray(threshold_vec, dtype=np.float32).reshape(1, -1)
     sequence_length = int(checkpoint.get("sequence_length", 12))
 
     mean = np.asarray(checkpoint["scaler_mean"], dtype=np.float32)
@@ -68,7 +84,8 @@ def evaluate_checkpoint_file(
             "parameters_count": total_params,
             "feature_names": feature_names,
             "risk_names": risk_names,
-            "threshold": threshold,
+            "threshold": round(default_threshold, 4),
+            "per_risk_thresholds": per_risk_thresholds,
         }
 
     # Load sequences and available labels
@@ -110,7 +127,7 @@ def evaluate_checkpoint_file(
     avg_latency_ms = (total_time / len(x_test)) * 1000
 
     probabilities = np.concatenate(outputs, axis=0)
-    predictions = probabilities >= threshold
+    predictions = probabilities >= threshold_arr
     truth = y_test.astype(bool)
 
     # Calculate overall & per-risk metrics
@@ -165,6 +182,8 @@ def evaluate_checkpoint_file(
             "latency_ms": round(avg_latency_ms, 2),
         },
         "per_risk": per_risk,
-        "threshold": threshold,
+        "threshold": round(default_threshold, 4),
+        "per_risk_thresholds": per_risk_thresholds,
+        "threshold_mode": "per_risk" if isinstance(raw_per_risk, dict) and raw_per_risk else "scalar",
         "dataset_name": test_csv_path.name,
     }

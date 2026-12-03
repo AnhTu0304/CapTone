@@ -695,7 +695,7 @@ export const AIComparisonView = () => {
                   <th style={{ padding: '14px 20px' }}>Chỉ Số Đánh Giá</th>
                   <th style={{ padding: '14px 16px' }}>{modelA.name} ({modelA.version})</th>
                   <th style={{ padding: '14px 16px' }}>{modelB.name} ({modelB.version})</th>
-                  <th style={{ padding: '14px 16px' }}>Độ Chênh Lệch ($\Delta$)</th>
+                  <th style={{ padding: '14px 16px' }}>Độ Chênh Lệch (Δ)</th>
                   <th style={{ padding: '14px 20px' }}>Biểu Đồ Trực Quan</th>
                   <th style={{ padding: '14px 20px' }}>Ý Nghĩa Kỹ Thuật</th>
                 </tr>
@@ -785,7 +785,7 @@ export const AIComparisonView = () => {
                   <th style={{ padding: '12px 16px' }}>Loại rủi ro K8s</th>
                   <th style={{ padding: '12px 12px', textAlign: 'right' }}>F1-Score (A)</th>
                   <th style={{ padding: '12px 12px', textAlign: 'right' }}>F1-Score (B)</th>
-                  <th style={{ padding: '12px 12px', textAlign: 'right' }}>$\Delta$ F1-Score</th>
+                  <th style={{ padding: '12px 12px', textAlign: 'right' }}>Δ F1-Score</th>
                   <th style={{ padding: '12px 12px', textAlign: 'right' }}>Recall (A / B)</th>
                   <th style={{ padding: '12px 12px', textAlign: 'right' }}>Báo Nhầm (A / B)</th>
                   <th style={{ padding: '12px 16px', textAlign: 'center' }}>Đánh Giá</th>
@@ -824,10 +824,10 @@ export const AIComparisonView = () => {
                         </span>
                       </td>
                       <td style={{ padding: '14px 12px', textAlign: 'right', fontFamily: 'var(--font-mono)', color: 'var(--dash-text-secondary)' }}>
-                        {rA.recall}% $\rightarrow$ <strong style={{ color: rB.recall >= rA.recall ? '#059669' : '#DC2626' }}>{rB.recall}%</strong>
+                        {rA.recall}% → <strong style={{ color: rB.recall >= rA.recall ? '#059669' : '#DC2626' }}>{rB.recall}%</strong>
                       </td>
                       <td style={{ padding: '14px 12px', textAlign: 'right', fontFamily: 'var(--font-mono)', color: 'var(--dash-text-secondary)' }}>
-                        {rA.false_positive_rate}% $\rightarrow$ <strong style={{ color: rB.false_positive_rate <= rA.false_positive_rate ? '#059669' : '#B45309' }}>{rB.false_positive_rate}%</strong>
+                        {rA.false_positive_rate}% → <strong style={{ color: rB.false_positive_rate <= rA.false_positive_rate ? '#059669' : '#B45309' }}>{rB.false_positive_rate}%</strong>
                       </td>
                       <td style={{ padding: '14px 16px', textAlign: 'center' }}>
                         <span
