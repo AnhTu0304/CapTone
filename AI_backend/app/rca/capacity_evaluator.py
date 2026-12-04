@@ -358,6 +358,7 @@ class TwoTierScalingEngine:
         requested_cpu_milli: float | None = None,
         requested_memory_bytes: int | None = None,
         service_metrics: Any | None = None,
+        proactive_overload: bool = False,
     ) -> TwoTierScalingResult:
         svc_lat_arg = float(getattr(service_metrics, "latency", 0.0) or 0.0) if service_metrics and getattr(service_metrics, "latency", None) is not None else None
         pod_assessment = self.pod_analyzer.analyze(pods, service_latency_ms=svc_lat_arg)
@@ -392,8 +393,9 @@ class TwoTierScalingEngine:
                 node_assessment=node_assessment,
             )
 
-        # CASE 2: TIER 1 - Check Pod Headroom
-        if pod_assessment.has_headroom:
+        # CASE 2: TIER 1 - Check Pod Headroom (bypass only on balanced Mức 1 proactive AI overload)
+        allow_proactive_scale_up = bool(proactive_overload and not pod_assessment.imbalance_detected)
+        if pod_assessment.has_headroom and not allow_proactive_scale_up:
             return TwoTierScalingResult(
                 decision="KEEP_CURRENT_REPLICAS",
                 recommended_action="NO_ACTION",
@@ -462,12 +464,20 @@ class TwoTierScalingEngine:
 
             new_rep = min(max_replicas, base_rep + step)
             surge_note = " (tải tăng đột biến, tăng nhanh +2 bản sao)" if step == 2 else ""
-            reason = (
-                f"Đã đánh giá 2 lớp năng lực: Toàn bộ {pod_assessment.ready_count} Pod hiện có đều đã chạm ngưỡng năng lực "
-                f"(Trung bình {pod_assessment.avg_cpu_pct:.1f}% CPU). "
-                f"{node_assessment.reason} "
-                f"Đề xuất Scale Up từ {base_rep} lên {new_rep} replicas{surge_note} để đảm bảo thông lượng và hạ độ trễ dịch vụ."
-            )
+            if allow_proactive_scale_up and pod_assessment.has_headroom:
+                reason = (
+                    f"Kích hoạt Scale Up chủ động (Mức 1): Mô hình AI GRU dự báo sớm quá tải kết hợp dấu hiệu tải thực đang tăng "
+                    f"(Trung bình {pod_assessment.avg_cpu_pct:.1f}% CPU trên {pod_assessment.ready_count} Pod). "
+                    f"{node_assessment.reason} "
+                    f"Chủ động mở rộng từ {base_rep} lên {new_rep} replicas để đón đầu tải."
+                )
+            else:
+                reason = (
+                    f"Đã đánh giá 2 lớp năng lực: Toàn bộ {pod_assessment.ready_count} Pod hiện có đều đã chạm ngưỡng năng lực "
+                    f"(Trung bình {pod_assessment.avg_cpu_pct:.1f}% CPU). "
+                    f"{node_assessment.reason} "
+                    f"Đề xuất Scale Up từ {base_rep} lên {new_rep} replicas{surge_note} để đảm bảo thông lượng và hạ độ trễ dịch vụ."
+                )
             return TwoTierScalingResult(
                 decision="SCALE_UP_APPROVED",
                 recommended_action="SCALE_REPLICAS",

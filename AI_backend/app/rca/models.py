@@ -127,3 +127,47 @@ def is_traffic_overload_signal(
     if rps >= 500.0 and lat_val >= 200.0:
         return True
     return rps > 60.0 and (lat_val > 600.0 or cpu_val > 75.0 or err_val > 2.0)
+
+
+def evaluate_proactive_ai_overload(
+    prediction: Any | None,
+    metrics: Any | None,
+    current_replicas: int | None = None,
+) -> tuple[bool, bool, bool]:
+    """Return (proactive_cpu, proactive_traffic, has_rising_load) for Mức 1 proactive scaling.
+
+    Triggers when AI predicts TRAFFIC_OVERLOAD >= 0.78 or CPU_OVERLOAD >= 0.91 AND real load is
+    already rising (CPU >= 30% OR Latency >= 80ms OR Request Rate >= 80 rps when Pods <= 3).
+    """
+    if prediction is None or metrics is None:
+        return False, False, False
+
+    cpu_val = float(getattr(metrics, "cpu", 0.0) or 0.0)
+    lat_val = float(getattr(metrics, "latency", 0.0) or 0.0)
+    rps_val = float(getattr(metrics, "request_rate", 0.0) or 0.0)
+    rep_val = int(
+        current_replicas
+        if current_replicas is not None and current_replicas > 0
+        else (getattr(metrics, "replica_count", None) or 1)
+    )
+
+    has_rising_load = (
+        cpu_val >= 30.0
+        or lat_val >= 80.0
+        or (rps_val >= 80.0 and rep_val <= 3)
+    )
+    if not has_rising_load:
+        return False, False, False
+
+    detected = getattr(prediction, "detected_risks", None) or []
+    proactive_cpu = any(
+        getattr(r, "risk_type", None) == "CPU_OVERLOAD"
+        and float(getattr(r, "confidence", 0.0) or 0.0) >= 0.91
+        for r in detected
+    )
+    proactive_traffic = any(
+        getattr(r, "risk_type", None) == "TRAFFIC_OVERLOAD"
+        and float(getattr(r, "confidence", 0.0) or 0.0) >= 0.78
+        for r in detected
+    )
+    return proactive_cpu, proactive_traffic, True

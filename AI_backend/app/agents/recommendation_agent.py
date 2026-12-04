@@ -355,6 +355,7 @@ class RecommendationAgent:
                 nodes=kubernetes.nodes or [],
                 current_replicas=base_rep,
                 service_metrics=metrics,
+                proactive_overload=bool(getattr(conclusion, "proactive_ai_overload", False)),
             )
             action = two_tier_res.recommended_action
             target_replicas = two_tier_res.target_replicas

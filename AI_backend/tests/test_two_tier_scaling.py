@@ -1037,3 +1037,152 @@ def test_ai_traffic_overload_prediction_at_moderate_cpu_triggers_scale_up():
     rec = RecommendationAgent().recommend(conclusion=conclusion, kubernetes=k8s, historical=HistoricalContext(), metrics=metrics)
     assert rec.action == "SCALE_REPLICAS"
     assert rec.action_parameters.target_replicas >= 3
+
+
+@pytest.mark.parametrize(
+    "risk_type,conf,cpu,lat,rps,pods,expected_cause",
+    [
+        # Screenshot case: TRAFFIC_OVERLOAD=92%, CPU=28.9%, Latency=75ms, RPS=108.4 on 2 pods -> traffic_overload & scale 2->3
+        ("TRAFFIC_OVERLOAD", 0.92, 28.9, 75.0, 108.4, 2, "traffic_overload"),
+        # Rising CPU >= 30% + TRAFFIC_OVERLOAD >= 78% even with modest RPS & latency -> traffic_overload & scale 2->3
+        ("TRAFFIC_OVERLOAD", 0.78, 34.0, 60.0, 40.0, 2, "traffic_overload"),
+        # Rising Latency >= 80ms + CPU_OVERLOAD >= 91% even at CPU=26% -> cpu_saturation & scale 2->3
+        ("CPU_OVERLOAD", 0.91, 26.0, 95.0, 30.0, 2, "cpu_saturation"),
+    ],
+)
+def test_proactive_muc1_ai_overload_with_rising_load_scales_up(
+    risk_type: str,
+    conf: float,
+    cpu: float,
+    lat: float,
+    rps: float,
+    pods: int,
+    expected_cause: str,
+):
+    """Mức 1: AI forecast >= threshold (TRAFFIC 0.78 / CPU 0.91) + rising load (CPU>=30 | Lat>=80 | RPS>=80&Pods<=3) concludes overload & scales +1."""
+    from app.agents.historical_incident_agent import HistoricalContext
+    from app.agents.kubernetes_agent import KubernetesEventAgent
+    from app.agents.log_agent import LogAnalysisAgent
+    from app.agents.metrics_agent import MetricsAnalysisAgent
+    from app.agents.rca_agent import RootCauseAnalysisAgent
+    from app.agents.recommendation_agent import RecommendationAgent
+    from app.schemas.metrics import MetricPoint
+    from app.schemas.prediction import HeadPrediction, PredictionResponse, RiskScore
+    from app.schemas.rca import RCARequest
+
+    per_pod_rps = round(rps / pods, 2)
+    k8s = KubernetesData(
+        namespace="test-lab",
+        workload_name="ecommerce-store-app",
+        workload_type="Deployment",
+        desired_replicas=pods,
+        available_replicas=pods,
+        pod_status="Running",
+        restart_count=0,
+        all_pods=[
+            PodInfo(
+                pod_name=f"eco-{i+1}",
+                status="Running",
+                ready=True,
+                cpu_usage_pct=cpu,
+                latency_ms=lat,
+                request_rate=per_pod_rps,
+            )
+            for i in range(pods)
+        ],
+        nodes=[
+            NodeInfo(node_name="minikube-m02", status="Ready", conditions=NodeConditions(Ready=True), free_memory_bytes=6 * 1024 * 1024 * 1024),
+        ],
+    )
+    metrics = MetricPoint(cpu=cpu, ram=42.0, disk=12.0, latency=lat, request_rate=rps, http_5xx_rate=0.0, pod_restart_count=0, replica_count=pods)
+    prediction = PredictionResponse(
+        service_id="ecommerce-store-app",
+        threshold=0.78,
+        detected_risks=[RiskScore(risk_type=risk_type, confidence=conf)],
+        risk_outputs={
+            "CPU_OVERLOAD": HeadPrediction(confidence=conf if risk_type == "CPU_OVERLOAD" else 0.15),
+            "OOM": HeadPrediction(confidence=0.10),
+            "DISK_FULL": HeadPrediction(confidence=0.05),
+            "HIGH_LATENCY": HeadPrediction(confidence=0.12),
+            "HTTP_5XX_SPIKE": HeadPrediction(confidence=0.05),
+            "TRAFFIC_OVERLOAD": HeadPrediction(confidence=conf if risk_type == "TRAFFIC_OVERLOAD" else 0.15),
+        },
+    )
+    payload = RCARequest(service_id="ecommerce-store-app", metrics=metrics, kubernetes=k8s, prediction=prediction, logs=[])
+    conclusion = RootCauseAnalysisAgent().analyze(
+        metrics=MetricsAnalysisAgent().analyze(metrics),
+        logs=LogAnalysisAgent().analyze([]),
+        kubernetes=KubernetesEventAgent().analyze(k8s),
+        prediction=prediction,
+        historical=HistoricalContext(),
+        kubernetes_raw=k8s,
+        payload=payload,
+    )
+    assert conclusion.cause_code == expected_cause
+    assert conclusion.proactive_ai_overload is True
+    assert conclusion.result.confidence >= 0.85
+
+    rec = RecommendationAgent().recommend(conclusion=conclusion, kubernetes=k8s, historical=HistoricalContext(), metrics=metrics)
+    assert rec.action == "SCALE_REPLICAS"
+    assert rec.action_parameters.target_replicas == pods + 1
+
+
+def test_proactive_muc1_does_not_trigger_when_metrics_completely_idle():
+    """Hard negative: even if AI misfires, idle metrics (CPU < 30, Latency < 80, RPS < 80) must NOT scale up."""
+    from app.agents.historical_incident_agent import HistoricalContext
+    from app.agents.kubernetes_agent import KubernetesEventAgent
+    from app.agents.log_agent import LogAnalysisAgent
+    from app.agents.metrics_agent import MetricsAnalysisAgent
+    from app.agents.rca_agent import RootCauseAnalysisAgent
+    from app.agents.recommendation_agent import RecommendationAgent
+    from app.schemas.metrics import MetricPoint
+    from app.schemas.prediction import HeadPrediction, PredictionResponse, RiskScore
+    from app.schemas.rca import RCARequest
+
+    k8s = KubernetesData(
+        namespace="test-lab",
+        workload_name="ecommerce-store-app",
+        workload_type="Deployment",
+        desired_replicas=2,
+        available_replicas=2,
+        pod_status="Running",
+        restart_count=0,
+        all_pods=[
+            PodInfo(pod_name="eco-1", status="Running", ready=True, cpu_usage_pct=12.0, latency_ms=35.0, request_rate=7.5),
+            PodInfo(pod_name="eco-2", status="Running", ready=True, cpu_usage_pct=11.0, latency_ms=32.0, request_rate=7.5),
+        ],
+        nodes=[
+            NodeInfo(node_name="minikube-m02", status="Ready", conditions=NodeConditions(Ready=True), free_memory_bytes=6 * 1024 * 1024 * 1024),
+        ],
+    )
+    metrics = MetricPoint(cpu=11.5, ram=38.0, disk=12.0, latency=35.0, request_rate=15.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=2)
+    prediction = PredictionResponse(
+        service_id="ecommerce-store-app",
+        threshold=0.78,
+        detected_risks=[
+            RiskScore(risk_type="TRAFFIC_OVERLOAD", confidence=0.92),
+            RiskScore(risk_type="CPU_OVERLOAD", confidence=0.92),
+        ],
+        risk_outputs={
+            "CPU_OVERLOAD": HeadPrediction(confidence=0.92),
+            "OOM": HeadPrediction(confidence=0.05),
+            "DISK_FULL": HeadPrediction(confidence=0.05),
+            "HIGH_LATENCY": HeadPrediction(confidence=0.05),
+            "HTTP_5XX_SPIKE": HeadPrediction(confidence=0.02),
+            "TRAFFIC_OVERLOAD": HeadPrediction(confidence=0.92),
+        },
+    )
+    payload = RCARequest(service_id="ecommerce-store-app", metrics=metrics, kubernetes=k8s, prediction=prediction, logs=[])
+    conclusion = RootCauseAnalysisAgent().analyze(
+        metrics=MetricsAnalysisAgent().analyze(metrics),
+        logs=LogAnalysisAgent().analyze([]),
+        kubernetes=KubernetesEventAgent().analyze(k8s),
+        prediction=prediction,
+        historical=HistoricalContext(),
+        kubernetes_raw=k8s,
+        payload=payload,
+    )
+    assert conclusion.cause_code == "unknown"
+    assert conclusion.proactive_ai_overload is False
+    rec = RecommendationAgent().recommend(conclusion=conclusion, kubernetes=k8s, historical=HistoricalContext(), metrics=metrics)
+    assert rec.action == "NO_ACTION"

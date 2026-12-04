@@ -22,6 +22,7 @@ class RCAConclusion:
     explanation: str
     historical_context_used: bool = False
     similar_incident_ids: list[str] | None = None
+    proactive_ai_overload: bool = False
 
 
 class RootCauseAnalysisAgent:
@@ -320,4 +321,5 @@ class RootCauseAnalysisAgent:
             explanation=" ".join(explanation_parts),
             historical_context_used=bool(historical.similar_incident_ids),
             similar_incident_ids=historical.similar_incident_ids,
+            proactive_ai_overload=cause_eval.proactive_ai_overload,
         )

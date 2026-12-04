@@ -1003,7 +1003,7 @@ export class AiService {
             k8sPodStatus === 'error' ||
             k8sPodStatus === 'oomkilled';
           const hasActiveLoadSignal =
-            (reqRateMetric >= 30 || cpuMetric >= 35) &&
+            (reqRateMetric >= 30 || cpuMetric >= 30 || latMetric >= 80) &&
             err5xxMetric < 5 &&
             restartMetric < 3 &&
             !hasActiveCrashStatus;

@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Depends
 from starlette.concurrency import run_in_threadpool
 
-from app.agents.historical_incident_agent import HistoricalIncidentAgent
+from app.agents.historical_incident_agent import HistoricalIncidentAgent, normalize_cause
 from app.agents.kubernetes_agent import KubernetesEventAgent
 from app.agents.log_agent import LogAnalysisAgent
 from app.agents.metrics_agent import MetricsAnalysisAgent
@@ -154,6 +154,11 @@ async def analyze_root_cause(
                     historical,
                     recommendation,
                 )
+                if conclusion.proactive_ai_overload and normalize_cause(llm_result.root_cause.cause) == "unknown":
+                    llm_result.root_cause = conclusion.result.model_copy(deep=True)
+                    llm_result.evidence = list(conclusion.evidence)
+                    llm_result.recommendation = recommendation.model_copy(deep=True)
+                    llm_result.explanation = conclusion.explanation
                 record_ai_rca("openai", "success", time.perf_counter() - rca_started)
                 return RCAResponse(
                     service_id=payload.service_id,

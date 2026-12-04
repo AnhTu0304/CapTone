@@ -12,6 +12,7 @@ from app.rca.models import (
     EvidenceSource,
     EvidenceType,
     ValidationResult,
+    evaluate_proactive_ai_overload,
     is_traffic_overload_signal,
 )
 from app.schemas.kubernetes import KubernetesAnalysisResult, KubernetesData
@@ -41,6 +42,7 @@ class CauseEvaluationResult:
     related_risks: list[RelatedRiskItem] = field(default_factory=list)
     symptoms: list[str] = field(default_factory=list)
     explanation: str = ""
+    proactive_ai_overload: bool = False
 
 
 class CauseEvaluator:
@@ -848,6 +850,13 @@ class CauseEvaluator:
         # 5. EVALUATE: CPU_SATURATION
         # ----------------------------------------------------
         cpu_val = payload.metrics.cpu if (payload and payload.metrics) else None
+        lat_val = float(getattr(payload.metrics, "latency", 0.0) or 0.0) if (payload and payload.metrics) else 0.0
+        rps_val = float(getattr(payload.metrics, "request_rate", 0.0) or 0.0) if (payload and payload.metrics) else 0.0
+        proactive_cpu_pred, proactive_traffic_pred, _ = evaluate_proactive_ai_overload(
+            prediction=prediction,
+            metrics=payload.metrics if payload else None,
+            current_replicas=int(overload_rep),
+        )
         has_cpu_overload_pred = bool(
             prediction
             and prediction.detected_risks
@@ -862,6 +871,7 @@ class CauseEvaluator:
         )
         has_high_cpu = (
             (EvidenceType.HIGH_CPU_USAGE in ev_types)
+            or proactive_cpu_pred
             or (has_cpu_overload_pred and cpu_val is not None and cpu_val >= 38.0)
             or (cpu_val is not None and cpu_val >= 38.0 and has_high_latency)
         )
@@ -871,12 +881,24 @@ class CauseEvaluator:
 
         if has_high_cpu and not is_cpu_low:
             for_items = [e.description for e in valid_evs if e.evidence_type == EvidenceType.HIGH_CPU_USAGE]
+            is_early_proactive_cpu = bool(proactive_cpu_pred and not for_items and (cpu_val is None or cpu_val < 50.0))
             if not for_items and cpu_val is not None:
-                for_items = [f"Mức sử dụng CPU bão hòa ({cpu_val:.1f}%)" + (" kết hợp mô hình AI dự báo quá tải CPU" if has_cpu_overload_pred else "")]
+                if is_early_proactive_cpu:
+                    for_items = [
+                        f"Mô hình học sâu AI GRU dự báo sớm quá tải CPU (CPU_OVERLOAD >= 91%) kết hợp tải thực đang tăng "
+                        f"(CPU {cpu_val:.1f}%, Latency {lat_val:.1f}ms, {rps_val:.1f} req/s trên {int(overload_rep)} Pod)"
+                    ]
+                else:
+                    for_items = [f"Mức sử dụng CPU bão hòa ({cpu_val:.1f}%)" + (" kết hợp mô hình AI dự báo quá tải CPU" if has_cpu_overload_pred else "")]
             elif has_cpu_overload_pred:
                 for_items.append("Mô hình học sâu AI GRU dự báo rủi ro bão hòa CPU (CPU_OVERLOAD)")
             if has_high_latency and payload and payload.metrics:
                 for_items.append(f"Độ trễ xử lý dịch vụ tăng vọt ({payload.metrics.latency:.1f}ms > 250ms), gây nghẽn kết nối mạng")
+            explanation_text = (
+                "Mô hình AI dự báo sớm quá tải CPU kết hợp tín hiệu tải thực đang tăng; chủ động mở rộng bản sao trước khi CPU chạm ngưỡng bão hòa."
+                if is_early_proactive_cpu
+                else "Mức sử dụng CPU bão hòa kết hợp độ trễ mạng gia tăng; ứng dụng chạm ngưỡng năng lực phục vụ."
+            )
             return CauseEvaluationResult(
                 cause_code="cpu_saturation",
                 cause_label=self.CAUSE_LABELS["cpu_saturation"],
@@ -888,7 +910,8 @@ class CauseEvaluator:
                 missing_evidence=["Cần kiểm tra thêm số liệu CPU Throttling chi tiết"],
                 related_risks=related_risks,
                 symptoms=symptoms,
-                explanation="Mức sử dụng CPU bão hòa kết hợp độ trễ mạng gia tăng; ứng dụng chạm ngưỡng năng lực phục vụ.",
+                explanation=explanation_text,
+                proactive_ai_overload=proactive_cpu_pred,
             )
 
         # ----------------------------------------------------
@@ -898,7 +921,7 @@ class CauseEvaluator:
             payload
             and payload.metrics
             and (payload.metrics.latency or 0.0) >= 1000.0
-            and (payload.metrics.request_rate or 0.0) < max(60.0, traffic_req_threshold * 1.5)
+            and (payload.metrics.request_rate or 0.0) < (60.0 if proactive_traffic_pred else max(60.0, traffic_req_threshold * 1.5))
         )
         has_ai_traffic_risk = bool(
             prediction
@@ -909,14 +932,17 @@ class CauseEvaluator:
             )
         )
         has_ai_traffic_with_load = bool(
-            has_ai_traffic_risk
-            and payload is not None
-            and payload.metrics is not None
-            and (payload.metrics.request_rate or 0.0) >= 60.0
-            and (
-                (payload.metrics.cpu or 0.0) >= 50.0
-                or (payload.metrics.latency or 0.0) >= 150.0
-                or (payload.metrics.http_5xx_rate or 0.0) > 1.0
+            proactive_traffic_pred
+            or (
+                has_ai_traffic_risk
+                and payload is not None
+                and payload.metrics is not None
+                and (payload.metrics.request_rate or 0.0) >= 60.0
+                and (
+                    (payload.metrics.cpu or 0.0) >= 50.0
+                    or (payload.metrics.latency or 0.0) >= 150.0
+                    or (payload.metrics.http_5xx_rate or 0.0) > 1.0
+                )
             )
         )
         has_high_req_rate = (
@@ -941,12 +967,17 @@ class CauseEvaluator:
             ]
             if has_ai_traffic_with_load and not any("dự báo" in str(x).lower() for x in for_items):
                 for_items.append(
-                    f"Mô hình AI dự báo đột biến lưu lượng vượt ngưỡng (Traffic Spike) ở mức {payload.metrics.request_rate:.1f} req/s (CPU {payload.metrics.cpu:.1f}%, Latency {payload.metrics.latency:.1f}ms)"
+                    f"Mô hình AI dự báo sớm quá tải lưu lượng (TRAFFIC_OVERLOAD >= 78%) kết hợp tải thực đang tăng ({payload.metrics.request_rate:.1f} req/s trên {int(overload_rep)} Pod, CPU {payload.metrics.cpu:.1f}%, Latency {payload.metrics.latency:.1f}ms)"
                 )
             if not for_items and payload and payload.metrics:
                 for_items = [f"Lưu lượng yêu cầu cao đột biến: {payload.metrics.request_rate:.1f} req/s"]
             if has_high_latency and payload and payload.metrics:
                 for_items.append(f"Độ trễ mạng tăng cao ({payload.metrics.latency:.1f}ms) do hàng đợi kết nối bị ứ đọng")
+            explanation_text = (
+                "Mô hình AI dự báo đột biến lưu lượng truy cập kết hợp dấu hiệu tải thực đang tăng; chủ động mở rộng bản sao đón đầu tải."
+                if proactive_traffic_pred
+                else "Lưu lượng yêu cầu dịch vụ tăng cao đột biến gây quá tải tài nguyên xử lý."
+            )
             return CauseEvaluationResult(
                 cause_code="traffic_overload",
                 cause_label=self.CAUSE_LABELS["traffic_overload"],
@@ -958,7 +989,8 @@ class CauseEvaluator:
                 missing_evidence=["Chưa ghi nhận nghẽn băng thông mạng cụm"],
                 related_risks=related_risks,
                 symptoms=symptoms,
-                explanation="Lưu lượng yêu cầu dịch vụ tăng cao đột biến gây quá tải tài nguyên xử lý.",
+                explanation=explanation_text,
+                proactive_ai_overload=proactive_traffic_pred,
             )
 
         # ----------------------------------------------------
@@ -1004,6 +1036,7 @@ class CauseEvaluator:
                 related_risks=related_risks,
                 symptoms=symptoms,
                 explanation="Dịch vụ bị suy giảm hiệu năng xử lý (độ trễ phản hồi tăng cao, nghẽn hàng đợi kết nối).",
+                proactive_ai_overload=bool(proactive_cpu_pred or proactive_traffic_pred),
             )
 
         # ----------------------------------------------------
