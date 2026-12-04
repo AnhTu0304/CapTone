@@ -3,6 +3,8 @@ import assert from 'node:assert';
 import { pool } from '../config/database';
 import { closeRedis } from '../config/redis';
 import { AiService } from '../services/ai.service';
+import { TelemetryAggregatorService } from '../services/telemetryAggregator.service';
+import { TelemetryBufferService } from '../services/telemetryBuffer.service';
 import { TelemetryPipelineService } from '../services/telemetryPipeline.service';
 import { RecoveryVerificationService, ITelemetrySample } from '../services/recoveryVerification.service';
 import { HealingActionModel } from '../models/healingAction.model';
@@ -911,5 +913,126 @@ describe('Post-action recovery verification window & pre-action sample filtering
     const sustainedCalls = executedParams.filter((c) => c.isSustainedCall);
     assert.strictEqual(sustainedCalls.length, 1);
     assert.strictEqual(sustainedCalls[0].values[5], new Date(baseMs).toISOString());
+  });
+
+  test('verifyPendingActionsFromSlidingWindow triggers immediate Re-RCA on 12 sliding points when SCALE_REPLICAS fails verification', async () => {
+    const finalizedCalls: any[] = [];
+    const evalCalls: any[] = [];
+    const completed48sAgoMs = Date.now() - 48_000;
+
+    mock.method(WorkloadModel, 'resolveK8sTarget', async (svc: string) => ({
+      targetName: svc,
+      workloadId: '46cc7435-0e81-41d5-866e-8d14b35581b5',
+      namespace: 'test-lab',
+      workloadType: 'Deployment',
+    }));
+    mock.method(HealingActionModel, 'finalizeRecoveryVerificationOutcome', async (id: string, verification: any) => {
+      finalizedCalls.push({ id, verification });
+      return { id };
+    });
+    mock.method(pool, 'query', async (sql: string) => {
+      if (typeof sql === 'string') {
+        if (sql.includes("h.execution_status = 'RUNNING'") && sql.includes('LIMIT 1')) {
+          return { rows: [{ id: 'act-slide-fail-1' }], rowCount: 1 } as any;
+        }
+        if (sql.includes('FROM deployments')) {
+          return { rows: [{ desired_replicas: 3, available_replicas: 3 }], rowCount: 1 } as any;
+        }
+        if (sql.includes('FROM healing_actions h') && sql.includes('AS effective_completed_at')) {
+          if (finalizedCalls.length > 0) {
+            return { rows: [], rowCount: 0 } as any;
+          }
+          return {
+            rows: [
+              {
+                id: 'act-slide-fail-1',
+                incident_id: 'inc-slide-fail-1',
+                action_code: 'SCALE_REPLICAS',
+                action_result: { agent_status: 'COMPLETED', details: { rollout_settled: false } },
+                effective_completed_at: new Date(completed48sAgoMs).toISOString(),
+              },
+            ],
+            rowCount: 1,
+          } as any;
+        }
+      }
+      return { rows: [], rowCount: 0 } as any;
+    });
+
+    // Post-settling window (> completed + 12s grace): earlier samples congested (CPU 71%, Latency 266ms),
+    // tail sample CPU 71% / Latency 260ms so tail recovery doesn't defer past 45s.
+    const firstPostMs = completed48sAgoMs + 12_000 + 5_000;
+    const slidingDegraded: ITelemetrySample[] = Array.from({ length: 12 }, (_, idx) => ({
+      cpu: 71,
+      ram: 35,
+      disk: 12,
+      request_rate: 104,
+      latency: idx < 5 ? 70 : 266,
+      http_5xx_rate: 0,
+      pod_restart_count: 0,
+      replica_count: 3,
+      time_bucket: new Date(firstPostMs + (idx - 5) * 5_000).toISOString(),
+    }));
+
+    mock.method(TelemetryBufferService, 'getDisplayPoints', async () => slidingDegraded as any);
+    mock.method(TelemetryAggregatorService, 'evaluateAndDiagnoseService', async (svc: string, opts: any) => {
+      evalCalls.push({ svc, len: opts?.providedSequence?.length, autoTriggerRca: opts?.autoTriggerRca });
+      return {
+        service_id: svc,
+        evaluated_at: new Date().toISOString(),
+        rca_triggered: false,
+      } as any;
+    });
+
+    await TelemetryPipelineService.verifyPendingActionsFromSlidingWindow('ecommerce-store-app', CLUSTER_ID, slidingDegraded, ORG_ID);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.strictEqual(finalizedCalls.length, 1);
+    assert.strictEqual(finalizedCalls[0].verification.verified, false);
+    assert.strictEqual(finalizedCalls[0].verification.details.status, 'VERIFICATION_FAILED');
+    assert.strictEqual(evalCalls.length, 1, 'Expected immediate Re-RCA invocation right after FAILED verification');
+    assert.strictEqual(evalCalls[0].len, 12);
+    assert.strictEqual(evalCalls[0].autoTriggerRca, true);
+  });
+
+  test('tumbling 12/12 batch runs pre-RCA pending verification before calling evaluateAndDiagnoseService', async () => {
+    const order: string[] = [];
+    const baseMs = Date.now() + 300_000;
+    const twelvePoints = Array.from({ length: 12 }, (_, idx) => ({
+      cpu: 72,
+      ram: 36,
+      disk: 12,
+      request_rate: 105,
+      latency: 265,
+      http_5xx_rate: 0,
+      pod_restart_count: 0,
+      replica_count: 3,
+      time_bucket: new Date(baseMs + idx * 5_000).toISOString(),
+    }));
+
+    mock.method(TelemetryBufferService, 'getDisplayPoints', async () => twelvePoints as any);
+    mock.method(TelemetryBufferService, 'getFreshBatch', async () => ({
+      organizationId: ORG_ID,
+      clusterId: CLUSTER_ID,
+      points: twelvePoints,
+      latestTimeBucket: new Date(baseMs + 11 * 5_000),
+    }) as any);
+    mock.method(TelemetryPipelineService, 'verifyPendingActionsOnFallback', async () => {
+      order.push('pre_rca_verify');
+    });
+    mock.method(TelemetryAggregatorService, 'evaluateAndDiagnoseService', async () => {
+      order.push('evaluate_and_diagnose');
+      return {
+        service_id: 'pre-verify-order-svc',
+        evaluated_at: new Date().toISOString(),
+        rca_triggered: false,
+        rule_evaluation: { anomalies: ['CPU_LATENCY_SATURATION'], requires_rca: true },
+      } as any;
+    });
+
+    await TelemetryPipelineService.processServiceBatch('pre-verify-order-svc', ORG_ID, CLUSTER_ID);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.deepStrictEqual(order.slice(0, 2), ['pre_rca_verify', 'evaluate_and_diagnose']);
   });
 });

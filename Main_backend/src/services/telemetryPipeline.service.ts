@@ -487,6 +487,15 @@ export class TelemetryPipelineService {
     this.isEvaluatingAiByService[lockKey] = true;
     (async () => {
       try {
+        // Chốt hậu kiểm các action RUNNING đã đủ cửa sổ ổn định trước khi gọi RCA & PolicyEngine,
+        // tránh lệch nhịp 3-4s làm PolicyEngine bỏ qua oan trong lúc chờ DB cập nhật.
+        await TelemetryPipelineService.verifyPendingActionsOnFallback(
+          serviceId,
+          clusterId,
+          displayPointsSnapshot,
+          organizationId
+        );
+
         const result = await TelemetryAggregatorService.evaluateAndDiagnoseService(serviceId, {
           bucketSeconds: 5,
           windowMinutes: 30,
@@ -610,7 +619,10 @@ export class TelemetryPipelineService {
     canonicalTargetName: string;
     minAgeSeconds: number;
     resolveIncidentOnPass: boolean;
-  }): Promise<void> {
+  }): Promise<{ verifiedCount: number; passedCount: number; failedCount: number }> {
+    let verifiedCount = 0;
+    let passedCount = 0;
+    let failedCount = 0;
     const {
       serviceId,
       clusterId,
@@ -725,6 +737,7 @@ export class TelemetryPipelineService {
         ? `Hậu kiểm thành công sau chu kỳ ${evalSeq.length} điểm viễn trắc hậu hành động: Dịch vụ '${serviceId}' đã phục hồi ổn định.`
         : `Hậu kiểm thất bại cho '${serviceId}': ${rowViolations.join('; ') || 'Thiếu đủ dữ liệu viễn trắc hợp lệ'}`;
 
+      let didFinalize = false;
       await HealingActionModel.finalizeRecoveryVerificationOutcome(succRow.id, {
         verificationType: 'K8S_POST_HEALING_PROBE',
         verified: rowHealthy,
@@ -746,7 +759,20 @@ export class TelemetryPipelineService {
         },
         durationMs: observationDurationMs,
         errorMessage: rowHealthy ? undefined : (rowViolations.join('; ') || 'Post-healing telemetry verification failed'),
-      }).catch(() => {});
+      })
+        .then((res) => {
+          if (res) didFinalize = true;
+        })
+        .catch(() => {});
+
+      if (didFinalize) {
+        verifiedCount += 1;
+        if (rowHealthy) {
+          passedCount += 1;
+        } else {
+          failedCount += 1;
+        }
+      }
 
       RecoveryVerificationService.broadcastRecoveryVerified({
         actionId: succRow.id,
@@ -770,6 +796,8 @@ export class TelemetryPipelineService {
         ).catch(() => {});
       }
     }
+
+    return { verifiedCount, passedCount, failedCount };
   }
 
   /**
@@ -805,7 +833,7 @@ export class TelemetryPipelineService {
           targetAliasesLower,
           validTargetWorkloadId,
           canonicalTargetName,
-          minAgeSeconds: 35,
+          minAgeSeconds: 30,
           resolveIncidentOnPass: false,
         });
       } catch (err: any) {
@@ -893,7 +921,7 @@ export class TelemetryPipelineService {
         });
         const isCleanRecovery = !ruleEval.requires_rca && ruleEval.anomalies.length === 0 && restartDelta === 0;
 
-        await this.verifyPendingActionsForBatch({
+        const outcome = await this.verifyPendingActionsForBatch({
           serviceId,
           clusterId,
           providedSequence: seq,
@@ -904,6 +932,41 @@ export class TelemetryPipelineService {
           minAgeSeconds: isCleanRecovery ? 30 : 45,
           resolveIncidentOnPass: isCleanRecovery,
         });
+
+        if (outcome.failedCount > 0) {
+          const lockKey = this.buildLockKey(serviceId, scopedOrgId, clusterId || 'default');
+          if (!isInfrastructureControlPlaneWorkload(serviceId) && !this.isEvaluatingAiByService[lockKey]) {
+            const displayPoints = await TelemetryBufferService.getDisplayPoints(
+              serviceId,
+              5,
+              12,
+              scopedOrgId,
+              clusterId || 'default'
+            );
+            if (displayPoints.length >= 12) {
+              const latestSlidePt = displayPoints[displayPoints.length - 1];
+              const latestTs = RecoveryVerificationService.parseTimestamp(latestSlidePt);
+              if (latestTs) {
+                this.lastEvaluatedBucketTimestamp[lockKey] = latestTs;
+              }
+              this.lastFastTriggerAtMs[lockKey] = Date.now();
+              delete this.urgentReasonByService[lockKey];
+              console.log(
+                `⚡ [TelemetryPipeline] POST-FAIL RE-RCA '${serviceId}': Hậu kiểm vừa chốt FAILED, kích hoạt ngay GRU + RCA trên 12 điểm trượt gần nhất!`
+              );
+              this.launchAsyncAiEvaluation({
+                serviceId,
+                clusterId: clusterId || 'default',
+                organizationId: scopedOrgId,
+                lockKey,
+                batchPointsSnapshot: displayPoints.slice(-12),
+                displayPointsSnapshot: [...displayPoints],
+                activeStep: Math.min(seq.length, 12),
+                triggerMode: 'fast_trigger',
+              });
+            }
+          }
+        }
       } catch (err: any) {
         console.warn(`[TelemetryPipelineService] Sliding verification warning for ${serviceId}:`, err?.message || err);
       }
@@ -990,7 +1053,7 @@ export class TelemetryPipelineService {
              SELECT 1 FROM healing_actions ha
              WHERE ha.incident_id = i.id
                AND ha.execution_status::text IN ('COMPLETED', 'SUCCEEDED')
-               AND ha.completed_at > NOW() - interval '30 seconds'
+               AND COALESCE(NULLIF(ha.result->>'agent_completed_at', '')::timestamptz, ha.completed_at) > NOW() - interval '30 seconds'
            )
            AND NOT EXISTS (
              SELECT 1 FROM healing_actions ha_unv
