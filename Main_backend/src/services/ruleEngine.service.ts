@@ -89,16 +89,14 @@ export class RuleEngineService {
       anomalies.push('CPU_LATENCY_SATURATION');
     }
 
-    // Rule 2: Extreme traffic burst (>= 150 RPS proactive), or > 40 RPS when Latency/CPU strained
-    const trafficBurstThresh = th.trafficRateThreshold || 150.0;
+    // Rule 2: Traffic Surge (only when high RPS causes CPU, Latency, or 5xx strain while pods <= max)
     const trafficStrainedThresh = 40.0;
-    const isTrafficBurst = metrics.request_rate >= trafficBurstThresh;
     const isTrafficWithStrain =
       metrics.request_rate > trafficStrainedThresh &&
-      (metrics.latency > 200.0 || metrics.cpu > 65.0);
-    if ((isTrafficBurst || isTrafficWithStrain) && metrics.replica_count <= th.trafficMaxReplicas) {
+      (metrics.latency > 200.0 || metrics.cpu > 65.0 || metrics.http_5xx_rate > 1.0);
+    if (isTrafficWithStrain && metrics.replica_count <= th.trafficMaxReplicas) {
       triggeredRules.push(
-        `Rule 2 [Traffic Surge]: request_rate (${metrics.request_rate.toFixed(1)} req/s) with latency ${metrics.latency.toFixed(1)}ms, cpu ${metrics.cpu.toFixed(1)}%, replica count ${metrics.replica_count}`
+        `Rule 2 [Traffic Surge]: request_rate (${metrics.request_rate.toFixed(1)} req/s) with latency ${metrics.latency.toFixed(1)}ms, cpu ${metrics.cpu.toFixed(1)}%, 5xx ${metrics.http_5xx_rate.toFixed(1)}%, replica count ${metrics.replica_count}`
       );
       anomalies.push('TRAFFIC_SURGE');
     }

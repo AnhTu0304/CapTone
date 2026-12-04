@@ -648,7 +648,13 @@ class CauseEvaluator:
             or 1
         )
         has_active_load_pressure = (
-            is_traffic_overload_signal(overload_rps, overload_cpu, overload_lat, traffic_req_threshold)
+            is_traffic_overload_signal(
+                overload_rps,
+                overload_cpu,
+                overload_lat,
+                traffic_req_threshold,
+                http_5xx_rate=overload_5xx,
+            )
             or (overload_cpu >= 38.0 and overload_lat >= 250.0)
             or overload_lat >= 450.0
         )
@@ -904,6 +910,7 @@ class CauseEvaluator:
                     payload.metrics.cpu,
                     payload.metrics.latency,
                     traffic_req_threshold,
+                    http_5xx_rate=payload.metrics.http_5xx_rate,
                 )
             )
         ) and not is_latency_dominated

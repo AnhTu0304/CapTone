@@ -568,6 +568,7 @@ export const AIPipelineFlowCanvas = ({
   // Nạp dữ liệu thực tế từ seriesSummaries & timesteps (khi mất kết nối Agent / Cụm -> toàn bộ hiển thị về 0.00)
   const liveMetrics = useMemo(() => {
     const map = {};
+    const rawLatest = {};
     for (const cfg of METRIC_CONFIGS) {
       if (!isAgentConnected) {
         map[cfg.key] = {
@@ -635,11 +636,22 @@ export const AIPipelineFlowCanvas = ({
         return Number.isInteger(num) ? String(num) : num.toFixed(2);
       };
 
+      rawLatest[cfg.key] = latestNum;
       map[cfg.key] = {
         latest: fmtVal(latestNum, summary?.latest),
         avg: fmtVal(avgNum, summary?.avg),
         max: fmtVal(maxNum, summary?.max),
         isWarning: latestNum >= cfg.threshold,
+      };
+    }
+    if (isAgentConnected && map.request_rate) {
+      const reqLatest = rawLatest.request_rate || 0;
+      const cpuLatest = rawLatest.cpu || 0;
+      const latLatest = rawLatest.latency || 0;
+      const err5xxLatest = rawLatest.http_5xx_rate || 0;
+      map.request_rate = {
+        ...map.request_rate,
+        isWarning: reqLatest > 40 && (latLatest > 200 || cpuLatest > 65 || err5xxLatest > 1),
       };
     }
     return map;
@@ -1265,7 +1277,8 @@ export const AIPipelineFlowCanvas = ({
       triggered:
         isAgentConnected &&
         Number(podCount) <= 4 &&
-        (liveReqVal >= 150 || (liveReqVal > 40 && (liveLatVal > 200 || liveCpuVal > 65))),
+        liveReqVal > 40 &&
+        (liveLatVal > 200 || liveCpuVal > 65 || live5xxVal > 1),
     },
     {
       id: 'R3',
@@ -1571,7 +1584,7 @@ export const AIPipelineFlowCanvas = ({
             {
               label: t('pipeline.inspector.ruleR2ReqNow'),
               value: t('pipeline.inspector.ruleR2ReqVal', { val: liveReqVal.toFixed(1) }),
-              highlight: liveReqVal > 40,
+              highlight: liveReqVal > 40 && (liveLatVal > 200 || liveCpuVal > 65 || live5xxVal > 1),
             },
             {
               label: t('pipeline.inspector.ruleR2PodsNow'),
@@ -1661,7 +1674,15 @@ export const AIPipelineFlowCanvas = ({
           { label: t('pipeline.inspector.metricCurrentVal'), value: `${live.latest} ${cfg.unit}`, highlight: Boolean(live.isWarning) },
           { label: t('pipeline.inspector.metricAvg12'), value: `${live.avg} ${cfg.unit}` },
           { label: t('pipeline.inspector.metricMaxPeak'), value: `${live.max} ${cfg.unit}` },
-          { label: t('pipeline.inspector.metricThreshold'), value: `> ${cfg.threshold} ${cfg.unit}` },
+          {
+            label: t('pipeline.inspector.metricThreshold'),
+            value:
+              cfg.key === 'request_rate'
+                ? t('pipeline.inspector.metricReqThreshold', {
+                    defaultValue: '> 40 Req/s (khi CPU > 65% / Latency > 200ms / 5xx > 1%)',
+                  })
+                : `> ${cfg.threshold} ${cfg.unit}`,
+          },
         ],
         nextStep: t('pipeline.inspector.metricNext'),
         actionLabel: t('pipeline.inspector.viewMetricsBtn'),

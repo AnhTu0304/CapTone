@@ -330,7 +330,13 @@ class EvidenceCollector:
                 ))
 
             traffic_req_threshold = float(os.getenv("TRAFFIC_OVERLOAD_REQ_RATE", "900.0"))
-            if is_traffic_overload_signal(m.request_rate, m.cpu, m.latency, traffic_req_threshold):
+            if is_traffic_overload_signal(
+                m.request_rate,
+                m.cpu,
+                m.latency,
+                traffic_req_threshold,
+                http_5xx_rate=m.http_5xx_rate,
+            ):
                 evidences.append(EvidenceItem(
                     source=EvidenceSource.METRICS,
                     evidence_type=EvidenceType.HIGH_REQUEST_RATE,

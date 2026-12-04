@@ -706,12 +706,12 @@ describe('Post-action recovery verification window & pre-action sample filtering
     );
   });
 
-  test('Rule 2 (Traffic Surge) ignores healthy 45 req/s (74ms/48% CPU) and triggers at >= 60 req/s or > 40 req/s with strain', () => {
+  test('Rule 2 (Traffic Surge) ignores healthy high req/s (74ms/30% CPU/0% 5xx) and triggers at > 40 req/s with strain', () => {
     assert.strictEqual(
       TelemetryPipelineService.hasConsecutiveUrgentAnomalies('ecommerce-store-app', [
-        { cpu: 48, ram: 35, disk: 12, latency: 74, request_rate: 45, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
-        { cpu: 47, ram: 35, disk: 12, latency: 78, request_rate: 46, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
-        { cpu: 48, ram: 35, disk: 12, latency: 74, request_rate: 45, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 30, ram: 35, disk: 12, latency: 74, request_rate: 155, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 28, ram: 35, disk: 12, latency: 78, request_rate: 154, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 29, ram: 35, disk: 12, latency: 74, request_rate: 156, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
       ]),
       false
     );
@@ -727,9 +727,9 @@ describe('Post-action recovery verification window & pre-action sample filtering
 
     assert.strictEqual(
       TelemetryPipelineService.hasConsecutiveUrgentAnomalies('ecommerce-store-app', [
-        { cpu: 30, ram: 35, disk: 12, latency: 74, request_rate: 62, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
-        { cpu: 30, ram: 35, disk: 12, latency: 76, request_rate: 65, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
-        { cpu: 30, ram: 35, disk: 12, latency: 74, request_rate: 60, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 70, ram: 35, disk: 12, latency: 74, request_rate: 62, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 68, ram: 35, disk: 12, latency: 76, request_rate: 65, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 69, ram: 35, disk: 12, latency: 74, request_rate: 60, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
       ]),
       true
     );

@@ -961,20 +961,21 @@ def test_storage_exhaustion_still_runs_cleanup_after_unrelated_restart_deploymen
 
 
 def test_healthy_high_rps_without_cpu_or_latency_strain_keeps_headroom_and_no_action():
-    """67-82 RPS with low CPU (6%) and low latency (18ms) must NOT trigger overload or blind scale-up."""
+    """High RPS (82-155 RPS) with low CPU (<=24%), fast latency (<=58ms), and 0% 5xx must NOT trigger overload."""
     from app.rca.models import is_traffic_overload_signal
 
     assert is_traffic_overload_signal(82.0, 6.0, 18.0, req_threshold=150.0) is False
+    assert is_traffic_overload_signal(155.0, 24.0, 58.0, req_threshold=150.0) is False
     assert is_traffic_overload_signal(67.0, 10.0, 220.0, req_threshold=150.0) is True
-    assert is_traffic_overload_signal(155.0, 6.0, 18.0, req_threshold=150.0) is True
+    assert is_traffic_overload_signal(155.0, 70.0, 58.0, req_threshold=150.0) is True
+    assert is_traffic_overload_signal(65.0, 24.0, 58.0, http_5xx_rate=2.0) is True
 
     analyzer = PodCapacityAnalyzer()
     pods = [
-        PodInfo(pod_name="app-1", status="Running", ready=True, cpu_usage_pct=6.0, latency_ms=18.0, request_rate=28.0),
-        PodInfo(pod_name="app-2", status="Running", ready=True, cpu_usage_pct=6.0, latency_ms=17.0, request_rate=27.0),
-        PodInfo(pod_name="app-3", status="Running", ready=True, cpu_usage_pct=5.5, latency_ms=18.0, request_rate=27.0),
+        PodInfo(pod_name="app-1", status="Running", ready=True, cpu_usage_pct=24.0, latency_ms=58.0, request_rate=78.0),
+        PodInfo(pod_name="app-2", status="Running", ready=True, cpu_usage_pct=23.5, latency_ms=56.0, request_rate=77.0),
     ]
     assessment = analyzer.analyze(pods)
     assert assessment.overloaded_count == 0
-    assert assessment.idle_count == 3
+    assert assessment.idle_count == 2
     assert assessment.has_headroom is True

@@ -139,6 +139,7 @@ class PodCapacityAnalyzer:
                 and (
                     req_rate is None
                     or req_rate < 10.0
+                    or cpu < 50.0
                     or (cpu < 65.0 and req_rate < self.high_request_rate_threshold)
                 )
             )
@@ -148,7 +149,7 @@ class PodCapacityAnalyzer:
                 or (req_rate is not None and req_rate >= self.high_request_rate_threshold)
                 or (effective_lat is not None and effective_lat >= self.safe_latency_threshold_ms)
             ) and not has_explicit_good_health
-            is_idle = cpu < self.idle_cpu_threshold and (effective_lat is None or effective_lat < self.normal_latency_threshold_ms) and (req_rate is None or req_rate < self.high_request_rate_threshold)
+            is_idle = cpu < self.idle_cpu_threshold and (effective_lat is None or effective_lat < self.normal_latency_threshold_ms) and (req_rate is None or req_rate < self.high_request_rate_threshold or (effective_lat is not None and effective_lat < self.normal_latency_threshold_ms))
 
             if is_overloaded:
                 overloaded_pods.append(p)
@@ -176,10 +177,10 @@ class PodCapacityAnalyzer:
         imbalance = (max_cpu - min_cpu) >= 35.0
 
         # Sufficient headroom exists if:
-        # 1. At least 1 pod is idle (< idle_cpu_threshold AND < high_request_rate_threshold)
+        # 1. At least 1 pod is idle (< idle_cpu_threshold AND < normal latency)
         # 2. Total aggregate headroom across siblings is at least 45% (equivalent to almost half a healthy pod)
-        # 3. Average request rate per pod does not exceed high request rate threshold
-        has_headroom = (len(idle_pods) >= 1) and (total_headroom >= 45.0) and (avg_req < self.high_request_rate_threshold)
+        # 3. Average request rate per pod does not exceed threshold OR cluster average CPU stays comfortably idle (< idle_cpu_threshold)
+        has_headroom = (len(idle_pods) >= 1) and (total_headroom >= 45.0) and (avg_req < self.high_request_rate_threshold or avg_cpu < self.idle_cpu_threshold)
 
         if has_headroom:
             reason = (
