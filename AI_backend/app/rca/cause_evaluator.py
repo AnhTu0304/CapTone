@@ -900,8 +900,28 @@ class CauseEvaluator:
             and (payload.metrics.latency or 0.0) >= 1000.0
             and (payload.metrics.request_rate or 0.0) < max(60.0, traffic_req_threshold * 1.5)
         )
+        has_ai_traffic_risk = bool(
+            prediction
+            and prediction.detected_risks
+            and any(
+                r.risk_type == "TRAFFIC_OVERLOAD" and (getattr(r, "confidence", 0) or 0) >= 0.70
+                for r in prediction.detected_risks
+            )
+        )
+        has_ai_traffic_with_load = bool(
+            has_ai_traffic_risk
+            and payload is not None
+            and payload.metrics is not None
+            and (payload.metrics.request_rate or 0.0) >= 60.0
+            and (
+                (payload.metrics.cpu or 0.0) >= 50.0
+                or (payload.metrics.latency or 0.0) >= 150.0
+                or (payload.metrics.http_5xx_rate or 0.0) > 1.0
+            )
+        )
         has_high_req_rate = (
             EvidenceType.HIGH_REQUEST_RATE in ev_types
+            or has_ai_traffic_with_load
             or (
                 payload is not None
                 and payload.metrics is not None
@@ -919,6 +939,10 @@ class CauseEvaluator:
                 e.description for e in valid_evs
                 if e.evidence_type == EvidenceType.HIGH_REQUEST_RATE
             ]
+            if has_ai_traffic_with_load and not any("dự báo" in str(x).lower() for x in for_items):
+                for_items.append(
+                    f"Mô hình AI dự báo đột biến lưu lượng vượt ngưỡng (Traffic Spike) ở mức {payload.metrics.request_rate:.1f} req/s (CPU {payload.metrics.cpu:.1f}%, Latency {payload.metrics.latency:.1f}ms)"
+                )
             if not for_items and payload and payload.metrics:
                 for_items = [f"Lưu lượng yêu cầu cao đột biến: {payload.metrics.request_rate:.1f} req/s"]
             if has_high_latency and payload and payload.metrics:
