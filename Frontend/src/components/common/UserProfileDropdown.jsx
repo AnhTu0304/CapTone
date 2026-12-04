@@ -142,21 +142,6 @@ export const UserProfileDropdown = ({
 
   const canAccessAdmin = isSuperAdmin || isAdmin;
 
-  // Nhãn hiển thị System Role cho Menu cá nhân (Header trigger & Card Badge)
-  const roleDisplay = useMemo(() => {
-    if (!activeSystemRole) {
-      return t('profileDropdown.noSystemRole');
-    }
-    return activeSystemRole;
-  }, [activeSystemRole, t]);
-
-  const roleSubtitle = roleDisplay;
-
-  // Không hiển thị nhãn USER theo yêu cầu, chỉ hiển thị khi là Admin / Super Admin (hoặc chưa gán role)
-  const shouldShowRoleSubtitle = useMemo(() => {
-    return ['SUPER_ADMIN', 'SYSTEM_ADMIN', 'ADMIN'].includes(activeSystemRole);
-  }, [activeSystemRole]);
-
   // Xử lý đóng khi click bên ngoài và khi nhấn Escape
   useEffect(() => {
     const handleClickOutside = (e) => {
@@ -350,7 +335,7 @@ export const UserProfileDropdown = ({
           </div>
         )}
 
-        {/* Họ tên & Nhãn vai trò (Ẩn trên mobile thông qua class .admin-profile-meta) */}
+        {/* Họ tên (Ẩn trên mobile thông qua class .admin-profile-meta) */}
         <div className="admin-profile-meta" style={{ textAlign: 'left' }}>
           <div
             style={{
@@ -366,22 +351,6 @@ export const UserProfileDropdown = ({
           >
             {displayName}
           </div>
-          {shouldShowRoleSubtitle && (
-            <div
-              style={{
-                fontSize: '0.6875rem',
-                color: activeSystemRole ? '#059669' : '#64748B',
-                fontWeight: 600,
-                display: 'flex',
-                alignItems: 'center',
-                gap: '4px',
-                marginTop: '1px',
-              }}
-            >
-              <Shield size={10} color={activeSystemRole ? '#059669' : '#64748B'} />
-              <span>{roleSubtitle}</span>
-            </div>
-          )}
         </div>
 
         <ChevronDown

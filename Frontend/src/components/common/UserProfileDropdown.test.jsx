@@ -28,7 +28,7 @@ describe('UserProfileDropdown Component - System Role Display Suite', () => {
     localStorage.clear();
   });
 
-  test('TC01: User có System Role SUPER_ADMIN -> hiển thị SUPER_ADMIN ở header trigger và popover', () => {
+  test('TC01: User có System Role SUPER_ADMIN -> header trigger ẩn SUPER_ADMIN, popover giữ quyền Admin', () => {
     mockCurrentUser = {
       id: 'usr-super-01',
       email: 'superadmin@selfheal.systems',
@@ -38,11 +38,11 @@ describe('UserProfileDropdown Component - System Role Display Suite', () => {
 
     render(<UserProfileDropdown />);
 
-    // Header trigger hiển thị đúng họ tên và SUPER_ADMIN
+    // Header trigger chỉ hiển thị họ tên, không hiển thị SUPER_ADMIN dưới tên
     expect(screen.getByText('Quản Trị Tối Cao')).toBeInTheDocument();
-    expect(screen.getByText('SUPER_ADMIN')).toBeInTheDocument();
+    expect(screen.queryByText('SUPER_ADMIN')).not.toBeInTheDocument();
 
-    // Mở dropdown kiểm tra card badge
+    // Mở dropdown kiểm tra card badge & điều hướng quyền
     const trigger = screen.getByRole('button', { name: /Menu hồ sơ/i });
     fireEvent.click(trigger);
 
@@ -51,7 +51,7 @@ describe('UserProfileDropdown Component - System Role Display Suite', () => {
     expect(screen.getByText('Nhật Ký Kiểm Toán SHA-256')).toBeInTheDocument();
   });
 
-  test('TC02: User có System Role SYSTEM_ADMIN -> hiển thị SYSTEM_ADMIN', () => {
+  test('TC02: User có System Role SYSTEM_ADMIN -> header trigger gọn, popover hiển thị SYSTEM_ADMIN', () => {
     mockCurrentUser = {
       id: 'usr-sysadmin-02',
       email: 'sysadmin@selfheal.systems',
@@ -62,7 +62,7 @@ describe('UserProfileDropdown Component - System Role Display Suite', () => {
     render(<UserProfileDropdown />);
 
     expect(screen.getByText('Quản Trị Vận Hành')).toBeInTheDocument();
-    expect(screen.getByText('SYSTEM_ADMIN')).toBeInTheDocument();
+    expect(screen.queryByText('SYSTEM_ADMIN')).not.toBeInTheDocument();
 
     const trigger = screen.getByRole('button', { name: /Menu hồ sơ/i });
     fireEvent.click(trigger);
@@ -71,7 +71,7 @@ describe('UserProfileDropdown Component - System Role Display Suite', () => {
     expect(screen.getByText('Bảng Quản Trị Hệ Thống')).toBeInTheDocument();
   });
 
-  test('TC03: User có cả System Role và Company Role -> menu cá nhân hiển thị System Role', () => {
+  test('TC03: User có cả System Role và Company Role -> menu cá nhân ưu tiên System Role trong popover', () => {
     mockCurrentUser = {
       id: 'usr-mixed-03',
       email: 'admin.devops@company.vn',
@@ -83,8 +83,8 @@ describe('UserProfileDropdown Component - System Role Display Suite', () => {
 
     render(<UserProfileDropdown />);
 
-    // Menu cá nhân PHẢI hiển thị System Role SYSTEM_ADMIN, không hiển thị DEVOPS hay Kỹ Sư Vận Hành
-    expect(screen.getByText('SYSTEM_ADMIN')).toBeInTheDocument();
+    // Header trigger không hiển thị role badge; không lấy Company Role
+    expect(screen.queryByText('SYSTEM_ADMIN')).not.toBeInTheDocument();
     expect(screen.queryByText('DEVOPS')).not.toBeInTheDocument();
     expect(screen.queryByText('Kỹ Sư Vận Hành')).not.toBeInTheDocument();
 
@@ -159,7 +159,7 @@ describe('UserProfileDropdown Component - System Role Display Suite', () => {
       })
     ).toBe('ADMIN');
 
-    // Kiểm tra render component với nhiều System Role:
+    // Kiểm tra render component với nhiều System Role (header gọn, mở popover có SUPER_ADMIN):
     mockCurrentUser = {
       id: 'usr-multi-sys-06',
       email: 'boss@selfheal.systems',
@@ -168,11 +168,14 @@ describe('UserProfileDropdown Component - System Role Display Suite', () => {
     };
 
     render(<UserProfileDropdown />);
+    expect(screen.getByText('Trần Đại Nghĩa')).toBeInTheDocument();
+    expect(screen.queryByText('SUPER_ADMIN')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Menu hồ sơ/i }));
     expect(screen.getByText('SUPER_ADMIN')).toBeInTheDocument();
   });
 
-  test('TC07: Thay đổi System Role trong DB -> giao diện cập nhật theo dữ liệu mới', () => {
-    // Ban đầu user chưa có System Role (ẩn role subtitle)
+  test('TC07: Thay đổi System Role trong DB -> header vẫn gọn và popover cập nhật theo dữ liệu mới', () => {
+    // Ban đầu user chưa có System Role
     mockCurrentUser = {
       id: 'usr-dynamic-07',
       email: 'dynamic@company.vn',
@@ -184,7 +187,7 @@ describe('UserProfileDropdown Component - System Role Display Suite', () => {
     expect(screen.getByText('Nguyễn Tiến Đạt')).toBeInTheDocument();
     expect(screen.queryByText('SUPER_ADMIN')).not.toBeInTheDocument();
 
-    // Cập nhật DB cấp System Role SUPER_ADMIN cho user
+    // Cập nhật DB cấp System Role SUPER_ADMIN cho user -> header trigger vẫn không hiện chữ SUPER_ADMIN
     mockCurrentUser = {
       id: 'usr-dynamic-07',
       email: 'dynamic@company.vn',
@@ -193,6 +196,8 @@ describe('UserProfileDropdown Component - System Role Display Suite', () => {
     };
 
     rerender(<UserProfileDropdown />);
+    expect(screen.queryByText('SUPER_ADMIN')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Menu hồ sơ/i }));
     expect(screen.getByText('SUPER_ADMIN')).toBeInTheDocument();
   });
 

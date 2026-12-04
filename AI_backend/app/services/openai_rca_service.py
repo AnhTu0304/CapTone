@@ -11,7 +11,7 @@ from app.schemas.kubernetes import KubernetesAnalysisResult
 from app.schemas.logs import LogAnalysisResult
 from app.schemas.metrics import MetricsAnalysisResult
 from app.schemas.prediction import PredictionResponse
-from app.agents.recommendation_agent import _extract_latest_failure_detail
+from app.agents.recommendation_agent import _extract_latest_failure_detail, assess_k8s_pod_health
 from app.schemas.rca import LLMRCAResult, RCARequest, RecommendationResult
 
 
@@ -182,45 +182,10 @@ class OpenAIRCAService:
             and prev_act_norm != "ROLLBACK_DEPLOYMENT"
         )
 
-        k = payload.kubernetes
-        has_unhealthy_pod_signal = False
-        if k is not None:
-            if (k.restart_count or 0) > 0:
-                has_unhealthy_pod_signal = True
-            elif k.pod_status and k.pod_status.strip().lower() != "running":
-                has_unhealthy_pod_signal = True
-            else:
-                for p in (k.all_pods or []):
-                    if (
-                        str(getattr(p, "status", "Running") or "Running").strip().lower() != "running"
-                        or getattr(p, "ready", True) is False
-                        or (getattr(p, "restart_count", 0) or 0) > 0
-                        or (
-                            getattr(p, "termination", None) is not None
-                            and getattr(p.termination, "last_exit_code", None) not in (None, 0)
-                        )
-                    ):
-                        has_unhealthy_pod_signal = True
-                        break
-                if not has_unhealthy_pod_signal:
-                    ev_text = " ".join(str(e) for e in (k.events or [])).lower()
-                    if any(
-                        tok in ev_text
-                        for tok in (
-                            "crashloopbackoff",
-                            "oomkilled",
-                            "readiness probe failed",
-                            "liveness probe failed",
-                            "imagepullbackoff",
-                        )
-                    ):
-                        has_unhealthy_pod_signal = True
-        if not has_unhealthy_pod_signal and payload.metrics and (payload.metrics.http_5xx_rate or 0.0) >= 5.0:
-            has_unhealthy_pod_signal = True
-        if not has_unhealthy_pod_signal:
-            log_text = " ".join(str(line) for line in (payload.logs or [])).lower()
-            if any(tok in log_text for tok in ("oomkilled", "out of memory", "fatal crash", "panic:")):
-                has_unhealthy_pod_signal = True
+        has_unhealthy_pod_signal, _ = assess_k8s_pod_health(
+            kubernetes=payload.kubernetes,
+            logs=payload.logs,
+        )
 
         # Bậc thang Cấp 2: Nếu RESTART_POD thất bại -> Leo thang lên REPLACE_POD (chỉ khi có Pod/crash thật)
         if (

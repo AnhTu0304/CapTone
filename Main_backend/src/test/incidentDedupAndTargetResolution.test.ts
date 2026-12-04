@@ -185,4 +185,39 @@ describe('Incident Deduplication, Rule 5 Delta Restarts & K8s Target Resolution'
     assert.ok(resNet.anomalies.includes('NETWORK_DEGRADATION'));
     assert.strictEqual(resNet.severity, 'HIGH');
   });
+
+  test('Rule 2 [Traffic Surge] ignores 67-82 RPS when CPU and latency stay healthy, and triggers on strain or >= 150 RPS', () => {
+    const healthyHighTraffic = RuleEngineService.evaluate({
+      service_id: 'testagent4-store-app',
+      metrics: { ...baseMetrics, cpu: 6, latency: 18, request_rate: 82, pod_restart_count: 0, replica_count: 3 },
+      pod_status: 'Running',
+      restart_delta: 0,
+      active_pod_issue: false,
+      k8s_events: [],
+    });
+    assert.strictEqual(healthyHighTraffic.is_anomalous, false);
+    assert.ok(!healthyHighTraffic.anomalies.includes('TRAFFIC_SURGE'));
+
+    const strainedTraffic = RuleEngineService.evaluate({
+      service_id: 'testagent4-store-app',
+      metrics: { ...baseMetrics, cpu: 15, latency: 250, request_rate: 67, pod_restart_count: 0, replica_count: 3 },
+      pod_status: 'Running',
+      restart_delta: 0,
+      active_pod_issue: false,
+      k8s_events: [],
+    });
+    assert.strictEqual(strainedTraffic.is_anomalous, true);
+    assert.ok(strainedTraffic.anomalies.includes('TRAFFIC_SURGE'));
+
+    const extremeBurst = RuleEngineService.evaluate({
+      service_id: 'testagent4-store-app',
+      metrics: { ...baseMetrics, cpu: 6, latency: 18, request_rate: 150, pod_restart_count: 0, replica_count: 3 },
+      pod_status: 'Running',
+      restart_delta: 0,
+      active_pod_issue: false,
+      k8s_events: [],
+    });
+    assert.strictEqual(extremeBurst.is_anomalous, true);
+    assert.ok(extremeBurst.anomalies.includes('TRAFFIC_SURGE'));
+  });
 });

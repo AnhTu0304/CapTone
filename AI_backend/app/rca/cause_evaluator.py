@@ -12,6 +12,7 @@ from app.rca.models import (
     EvidenceSource,
     EvidenceType,
     ValidationResult,
+    is_traffic_overload_signal,
 )
 from app.schemas.kubernetes import KubernetesAnalysisResult, KubernetesData
 from app.schemas.prediction import PredictionResponse
@@ -647,7 +648,7 @@ class CauseEvaluator:
             or 1
         )
         has_active_load_pressure = (
-            overload_rps >= traffic_req_threshold
+            is_traffic_overload_signal(overload_rps, overload_cpu, overload_lat, traffic_req_threshold)
             or (overload_cpu >= 38.0 and overload_lat >= 250.0)
             or overload_lat >= 450.0
         )
@@ -895,7 +896,16 @@ class CauseEvaluator:
         )
         has_high_req_rate = (
             EvidenceType.HIGH_REQUEST_RATE in ev_types
-            or (payload and payload.metrics and payload.metrics.request_rate >= traffic_req_threshold)
+            or (
+                payload is not None
+                and payload.metrics is not None
+                and is_traffic_overload_signal(
+                    payload.metrics.request_rate,
+                    payload.metrics.cpu,
+                    payload.metrics.latency,
+                    traffic_req_threshold,
+                )
+            )
         ) and not is_latency_dominated
         if has_high_req_rate:
             for_items = [

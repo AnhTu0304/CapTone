@@ -1265,7 +1265,7 @@ export const AIPipelineFlowCanvas = ({
       triggered:
         isAgentConnected &&
         Number(podCount) <= 4 &&
-        (liveReqVal >= 60 || (liveReqVal > 40 && (liveLatVal > 200 || liveCpuVal > 65))),
+        (liveReqVal >= 150 || (liveReqVal > 40 && (liveLatVal > 200 || liveCpuVal > 65))),
     },
     {
       id: 'R3',

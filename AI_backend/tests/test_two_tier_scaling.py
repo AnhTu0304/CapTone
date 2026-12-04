@@ -803,3 +803,178 @@ def test_staircase_scale_out_burst_plus_two_allows_cumulative_probe_restart():
         metrics=MetricPoint(cpu=82.5, ram=42.5, disk=12.0, latency=1211.4, request_rate=61.8, http_5xx_rate=0.0, pod_restart_count=1, replica_count=3),
     )
     assert rec_crash.action == "RESTART_POD"
+
+
+def test_http_5xx_application_failure_with_healthy_pods_stops_with_no_action():
+    """HTTP 5xx alone while all K8s pods are Running/Ready/0 restarts must not emit REPLACE_POD."""
+    from app.agents.historical_incident_agent import HistoricalContext
+    from app.agents.rca_agent import RCAConclusion, RootCauseResult
+    from app.agents.recommendation_agent import RecommendationAgent
+    from app.schemas.kubernetes import PodInfo
+    from app.schemas.metrics import MetricPoint
+    from app.schemas.rca import (
+        ActionHistoryContext,
+        ActionHistoryItem,
+        LLMRCAResult,
+        RCARequest,
+        RecommendationResult,
+    )
+    from app.services.openai_rca_service import OpenAIRCAService
+
+    agent = RecommendationAgent()
+    k8s_healthy_2pods = KubernetesData(
+        namespace="test-lab",
+        workload_name="testagent4-store-app",
+        workload_type="Deployment",
+        desired_replicas=2,
+        available_replicas=2,
+        pod_status="Running",
+        restart_count=0,
+        all_pods=[
+            PodInfo(pod_name="app-1", status="Running", ready=True, restart_count=0),
+            PodInfo(pod_name="app-2", status="Running", ready=True, restart_count=0),
+        ],
+    )
+    rca_5xx = RCAConclusion(
+        result=RootCauseResult(cause="Application errors", confidence=0.75, severity="HIGH"),
+        evidence=["Tỷ lệ lỗi HTTP 5xx cao (66.67%)"],
+        cause_code="application_failure",
+        explanation="HTTP 502/503 spike on healthy pods",
+    )
+    hist_restart_dep = ActionHistoryContext(
+        consecutive_failures=1,
+        circuit_breaker_tripped=False,
+        blocked_actions=["RESTART_DEPLOYMENT"],
+        history=[ActionHistoryItem(action="RESTART_DEPLOYMENT", result="FAILED")],
+    )
+    metrics_5xx = MetricPoint(
+        cpu=18.0, ram=40.0, disk=10.0, latency=250.0, request_rate=50.0, http_5xx_rate=66.67, pod_restart_count=0
+    )
+
+    rec_healthy = agent.recommend(
+        conclusion=rca_5xx,
+        kubernetes=k8s_healthy_2pods,
+        historical=HistoricalContext(),
+        previous_action="RESTART_DEPLOYMENT",
+        previous_action_result="FAILED",
+        action_history=hist_restart_dep,
+        metrics=metrics_5xx,
+    )
+    assert rec_healthy.action == "NO_ACTION"
+    assert rec_healthy.action_parameters.circuit_breaker_tripped is True
+    assert "Running/Ready" in rec_healthy.reason
+
+    # OpenAI enforcement guard must also preserve NO_ACTION instead of overriding back to REPLACE_POD
+    payload = RCARequest(
+        service_id="testagent4-store-app",
+        namespace="test-lab",
+        workload_type="Deployment",
+        metrics=metrics_5xx,
+        kubernetes=k8s_healthy_2pods,
+        previous_action="RESTART_DEPLOYMENT",
+        previous_action_result="FAILED",
+        previous_action_result_source="POST_ACTION_VERIFICATION",
+        action_history=hist_restart_dep,
+    )
+    llm_blind_replace = LLMRCAResult(
+        root_cause=RootCauseResult(cause="Application errors", confidence=0.75, severity="HIGH"),
+        evidence=["Tỷ lệ lỗi HTTP 5xx cao (66.67%)"],
+        recommendation=RecommendationResult(
+            action="REPLACE_POD",
+            reason="Try replacing pod on 5xx",
+            priority="HIGH",
+        ),
+        explanation="Application errors detected",
+        historical_context_used=False,
+        similar_incident_ids=[],
+    )
+    enforced = OpenAIRCAService._enforce_action_evidence(llm_blind_replace, payload, rec_healthy)
+    assert enforced.recommendation.action == "NO_ACTION"
+
+    # Control: when a pod is actually failing/restarting in K8s, Tier-2 still escalates to REPLACE_POD
+    k8s_unhealthy = k8s_healthy_2pods.model_copy(
+        update={
+            "restart_count": 2,
+            "all_pods": [
+                PodInfo(pod_name="app-1", status="Running", ready=False, restart_count=2),
+                PodInfo(pod_name="app-2", status="Running", ready=True, restart_count=0),
+            ],
+        }
+    )
+    rec_fault = agent.recommend(
+        conclusion=rca_5xx,
+        kubernetes=k8s_unhealthy,
+        historical=HistoricalContext(),
+        previous_action="RESTART_DEPLOYMENT",
+        previous_action_result="FAILED",
+        action_history=hist_restart_dep,
+        metrics=metrics_5xx,
+    )
+    assert rec_fault.action == "REPLACE_POD"
+
+
+def test_storage_exhaustion_still_runs_cleanup_after_unrelated_restart_deployment_failure():
+    """An earlier failed RESTART_DEPLOYMENT must not override a new DISK_FULL incident's CLEANUP_STORAGE."""
+    from app.agents.historical_incident_agent import HistoricalContext
+    from app.agents.rca_agent import RCAConclusion, RootCauseResult
+    from app.agents.recommendation_agent import RecommendationAgent
+    from app.schemas.kubernetes import PodInfo
+    from app.schemas.metrics import MetricPoint
+    from app.schemas.rca import ActionHistoryContext, ActionHistoryItem
+
+    agent = RecommendationAgent()
+    k8s = KubernetesData(
+        namespace="test-lab",
+        workload_name="testagent4-store-app",
+        workload_type="Deployment",
+        desired_replicas=2,
+        available_replicas=2,
+        pod_status="Running",
+        restart_count=0,
+        all_pods=[
+            PodInfo(pod_name="app-1", status="Running", ready=True, restart_count=0),
+            PodInfo(pod_name="app-2", status="Running", ready=True, restart_count=0),
+        ],
+    )
+    rca_disk = RCAConclusion(
+        result=RootCauseResult(cause="Storage capacity exhausted", confidence=0.88, severity="HIGH"),
+        evidence=["Disk usage reached 93%"],
+        cause_code="storage_exhaustion",
+        explanation="/tmp disk usage saturated",
+    )
+    hist_prev_restart = ActionHistoryContext(
+        consecutive_failures=1,
+        circuit_breaker_tripped=False,
+        blocked_actions=["RESTART_DEPLOYMENT"],
+        history=[ActionHistoryItem(action="RESTART_DEPLOYMENT", result="FAILED")],
+    )
+    rec = agent.recommend(
+        conclusion=rca_disk,
+        kubernetes=k8s,
+        historical=HistoricalContext(),
+        previous_action="RESTART_DEPLOYMENT",
+        previous_action_result="FAILED",
+        action_history=hist_prev_restart,
+        metrics=MetricPoint(cpu=5.0, ram=40.0, disk=93.0, latency=20.0, request_rate=6.0, http_5xx_rate=0.0),
+    )
+    assert rec.action == "CLEANUP_STORAGE"
+
+
+def test_healthy_high_rps_without_cpu_or_latency_strain_keeps_headroom_and_no_action():
+    """67-82 RPS with low CPU (6%) and low latency (18ms) must NOT trigger overload or blind scale-up."""
+    from app.rca.models import is_traffic_overload_signal
+
+    assert is_traffic_overload_signal(82.0, 6.0, 18.0, req_threshold=150.0) is False
+    assert is_traffic_overload_signal(67.0, 10.0, 220.0, req_threshold=150.0) is True
+    assert is_traffic_overload_signal(155.0, 6.0, 18.0, req_threshold=150.0) is True
+
+    analyzer = PodCapacityAnalyzer()
+    pods = [
+        PodInfo(pod_name="app-1", status="Running", ready=True, cpu_usage_pct=6.0, latency_ms=18.0, request_rate=28.0),
+        PodInfo(pod_name="app-2", status="Running", ready=True, cpu_usage_pct=6.0, latency_ms=17.0, request_rate=27.0),
+        PodInfo(pod_name="app-3", status="Running", ready=True, cpu_usage_pct=5.5, latency_ms=18.0, request_rate=27.0),
+    ]
+    assessment = analyzer.analyze(pods)
+    assert assessment.overloaded_count == 0
+    assert assessment.idle_count == 3
+    assert assessment.has_headroom is True

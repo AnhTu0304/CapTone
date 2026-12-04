@@ -768,6 +768,34 @@ describe('Diagram 2 Branched Pipeline Architecture (Full 01->03 + 4 Agents -> 16
       />
     );
     expect(screen.getByText(/0\/6 Luật Vi Phạm \(An toàn\)/i)).toBeInTheDocument();
+
+    // Case 4: Moderately high RPS (82 r/s < 150) with healthy CPU (6%) and Latency (18ms) keeps R2 safe
+    rerender(
+      <AIPipelineFlowCanvas
+        selectedService="ecommerce-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={3}
+        seriesSummaries={buildSummaries({ cpu: 6, latency: 18, requestRate: 82 })}
+      />
+    );
+    expect(screen.getByText(/0\/6 Luật Vi Phạm \(An toàn\)/i)).toBeInTheDocument();
+
+    // Case 5: Extreme RPS burst (>= 150 r/s) with <= 4 pods still triggers R2 proactively
+    rerender(
+      <AIPipelineFlowCanvas
+        selectedService="ecommerce-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={3}
+        seriesSummaries={buildSummaries({ cpu: 6, latency: 18, requestRate: 155 })}
+      />
+    );
+    expect(screen.getByText(/1\/6 Luật Vi Phạm/i)).toBeInTheDocument();
   });
 
   test('stops showing Nhánh AUTO Đang thực thi once agent_status is COMPLETED and incident/verification closed', () => {

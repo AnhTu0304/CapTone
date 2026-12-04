@@ -109,3 +109,18 @@ class ValidationResult:
     missing_data: list[str] = field(default_factory=list)
     dependency_evidences: list[EvidenceItem] = field(default_factory=list)
     unattributed_evidences: list[EvidenceItem] = field(default_factory=list)
+
+
+def is_traffic_overload_signal(
+    request_rate: float | None,
+    cpu: float | None,
+    latency: float | None,
+    req_threshold: float = 150.0,
+) -> bool:
+    """Classify RPS as traffic overload only on extreme bursts or when paired with CPU/latency strain."""
+    rps = float(request_rate or 0.0)
+    cpu_val = float(cpu or 0.0)
+    lat_val = float(latency or 0.0)
+    if rps >= req_threshold:
+        return True
+    return rps > 40.0 and (lat_val > 200.0 or cpu_val > 65.0)

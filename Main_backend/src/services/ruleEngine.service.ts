@@ -19,7 +19,7 @@ export interface RuleThresholds {
 const DEFAULT_THRESHOLDS: RuleThresholds = {
   cpuScaleThreshold: 80.0,
   latencyScaleThreshold: 200.0,
-  trafficRateThreshold: 70.0,
+  trafficRateThreshold: 150.0,
   trafficMaxReplicas: 4,
   ramCriticalThreshold: 85.0,
   podRestartThreshold: 3,
@@ -89,8 +89,8 @@ export class RuleEngineService {
       anomalies.push('CPU_LATENCY_SATURATION');
     }
 
-    // Rule 2: High Request Rate with low replicas (>= 60 RPS proactive, or > 40 RPS when Latency/CPU strained)
-    const trafficBurstThresh = 60.0;
+    // Rule 2: Extreme traffic burst (>= 150 RPS proactive), or > 40 RPS when Latency/CPU strained
+    const trafficBurstThresh = th.trafficRateThreshold || 150.0;
     const trafficStrainedThresh = 40.0;
     const isTrafficBurst = metrics.request_rate >= trafficBurstThresh;
     const isTrafficWithStrain =

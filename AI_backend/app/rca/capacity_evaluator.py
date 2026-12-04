@@ -77,7 +77,7 @@ class PodCapacityAnalyzer:
         idle_cpu_threshold: float = 50.0,
         safe_latency_threshold_ms: float = 250.0,
         normal_latency_threshold_ms: float = 120.0,
-        high_request_rate_threshold: float = 40.0,
+        high_request_rate_threshold: float = 75.0,
         throttled_threshold_pct: float = 10.0,
     ) -> None:
         self.safe_cpu_threshold = safe_cpu_threshold
@@ -136,7 +136,11 @@ class PodCapacityAnalyzer:
             has_explicit_good_health = (
                 effective_lat is not None and effective_lat < self.normal_latency_threshold_ms
                 and (throttled is None or throttled < 5.0)
-                and (req_rate is None or req_rate < 10.0)
+                and (
+                    req_rate is None
+                    or req_rate < 10.0
+                    or (cpu < 65.0 and req_rate < self.high_request_rate_threshold)
+                )
             )
 
             is_overloaded = (

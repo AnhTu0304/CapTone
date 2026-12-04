@@ -26,6 +26,63 @@ def _canonicalize_action_name(raw_action: str | None) -> str:
     return norm
 
 
+def assess_k8s_pod_health(
+    kubernetes: KubernetesData | None,
+    kubernetes_analysis: KubernetesAnalysisResult | None = None,
+    evidence: list | None = None,
+    logs: list | None = None,
+) -> tuple[bool, bool]:
+    """Assess whether Kubernetes reports a faulty Pod vs all Pods explicitly Running/Ready/0 restarts.
+
+    Returns ``(has_unhealthy_pod, all_pods_explicitly_healthy)``. HTTP 5xx rates alone do
+    not indicate a container fault when Pods are healthy, matching Agent's REPLACE_POD guard.
+    """
+    target_pod = bool(kubernetes_analysis and getattr(kubernetes_analysis, "target_pod_name", None))
+    pods = list(getattr(kubernetes, "all_pods", None) or []) if kubernetes else []
+    restart_cnt = (getattr(kubernetes, "restart_count", 0) or 0) if kubernetes else 0
+    pod_status_norm = str(getattr(kubernetes, "pod_status", "") or "").strip().lower()
+    top_pod_fault = restart_cnt > 0 or (bool(pod_status_norm) and pod_status_norm != "running")
+
+    any_pod_fault = any(
+        str(getattr(p, "status", "Running") or "Running").strip().lower() != "running"
+        or getattr(p, "ready", True) is False
+        or (getattr(p, "restart_count", 0) or 0) > 0
+        or (
+            getattr(p, "termination", None) is not None
+            and getattr(p.termination, "last_exit_code", None) not in (None, 0)
+        )
+        for p in pods
+    )
+
+    if target_pod or top_pod_fault or any_pod_fault:
+        return True, False
+
+    if pods:
+        # All listed K8s Pods are Running, Ready, and have 0 restarts -> Agent REPLACE_POD guard would abort.
+        return False, True
+
+    ev_text = " ".join(str(e) for e in (evidence or [])).lower()
+    k8s_ev_text = " ".join(str(e) for e in (getattr(kubernetes, "events", None) or [])).lower() if kubernetes else ""
+    log_text = " ".join(str(line) for line in (logs or [])).lower()
+
+    has_crash_signal = (
+        any(tok in ev_text for tok in ("crash", "backoff", "oom"))
+        or any(
+            tok in k8s_ev_text
+            for tok in (
+                "crashloopbackoff",
+                "oomkilled",
+                "readiness probe failed",
+                "liveness probe failed",
+                "imagepullbackoff",
+                "errimageneverpull",
+            )
+        )
+        or any(tok in log_text for tok in ("oomkilled", "out of memory", "fatal crash", "panic:"))
+    )
+    return has_crash_signal, False
+
+
 def _extract_latest_failure_detail(action_history: ActionHistoryContext | None) -> str | None:
     if not action_history or not action_history.history:
         return None
@@ -438,7 +495,6 @@ class RecommendationAgent:
         explicit_pod_fault_causes = {
             "unstable_pod",
             "memory_exhaustion",
-            "application_failure",
             "deployment_failure",
         }
         load_escalation_causes = {
@@ -447,36 +503,31 @@ class RecommendationAgent:
             "insufficient_replicas",
             "service_degradation",
         }
-        has_observed_unhealthy_pod = bool(
-            (kubernetes_analysis and kubernetes_analysis.target_pod_name)
-            or (kubernetes and (getattr(kubernetes, "restart_count", 0) > 0 or getattr(kubernetes, "pod_status", "") in {"CrashLoopBackOff", "Error"}))
-            or (metrics is not None and metrics.http_5xx_rate >= 5.0)
-            or any(
-                "crash" in str(e).lower() or "backoff" in str(e).lower() or "oom" in str(e).lower()
-                for e in (getattr(conclusion, "evidence", None) or getattr(conclusion, "evidence_for", None) or [])
-            )
-            or any(
-                str(getattr(p, "status", "Running") or "Running").strip().lower() != "running"
-                or getattr(p, "ready", True) is False
-                or (getattr(p, "restart_count", 0) or 0) > 0
-                or (
-                    getattr(p, "termination", None) is not None
-                    and getattr(p.termination, "last_exit_code", None) not in (None, 0)
-                )
-                for p in (getattr(kubernetes, "all_pods", None) or [])
-            )
+        conclusion_ev = getattr(conclusion, "evidence", None) or getattr(conclusion, "evidence_for", None) or []
+        has_observed_unhealthy_pod, all_pods_explicitly_healthy = assess_k8s_pod_health(
+            kubernetes=kubernetes,
+            kubernetes_analysis=kubernetes_analysis,
+            evidence=conclusion_ev,
         )
 
-        # Check if there is valid evidence indicating the fault is specifically tied to an unhealthy pod
-        has_pod_failure_evidence = (
-            cause in explicit_pod_fault_causes
+        # Require actual K8s pod fault (never fire blind REPLACE_POD when all K8s pods are Running/Ready/0 restarts)
+        has_pod_failure_evidence = (not all_pods_explicitly_healthy) and (
+            has_observed_unhealthy_pod
+            or cause in explicit_pod_fault_causes
             or prev_cause_norm in explicit_pod_fault_causes
-            or has_observed_unhealthy_pod
         )
         all_pods_verified_healthy = bool(
-            getattr(kubernetes, "all_pods", None)
-            and not has_observed_unhealthy_pod
-            and (cause in load_escalation_causes or prev_cause_norm in load_escalation_causes)
+            not has_observed_unhealthy_pod
+            and cause != "unknown"
+            and (
+                all_pods_explicitly_healthy
+                or cause == "application_failure"
+                or prev_cause_norm == "application_failure"
+                or (
+                    getattr(kubernetes, "all_pods", None)
+                    and (cause in load_escalation_causes or prev_cause_norm in load_escalation_causes)
+                )
+            )
         )
         direct_k8s_error_tokens = ("403", "forbidden", "not found", "timeout", "unsupported")
         has_direct_scale_err = any(
@@ -502,6 +553,8 @@ class RecommendationAgent:
 
         if (
             not is_untried_rollback
+            and action in {"RESTART_POD", "RESTART_DEPLOYMENT", "REPLACE_POD", "NO_ACTION"}
+            and cause not in {"dependency_failure", "database_cache_utilization", "probe_configuration_error", "network_degradation", "underutilized"}
             and (
                 (prev_act_norm in {"RESTART_POD", "RESTART_DEPLOYMENT"} and previous_action_result in {"FAILED", "PARTIAL"})
                 or ("RESTART_POD" in blocked_set and "REPLACE_POD" not in blocked_set)
@@ -517,9 +570,10 @@ class RecommendationAgent:
                 )
             elif all_pods_verified_healthy:
                 action = "NO_ACTION"
+                local_cb_tripped = True
                 reason = (
-                    "Đã kiểm tra toàn bộ Pod hiện tại đều Running/Ready (0 restart, HTTP 5xx < 5%) — "
-                    "không phát hiện Pod hư để thay thế (REPLACE_POD). Ngắt mạch an toàn (NO_ACTION) để tránh xóa nhầm Pod đang phục vụ tải."
+                    "Đã kiểm tra toàn bộ Pod hiện tại đều Running/Ready (0 restart, không phát hiện Pod lỗi K8s) — "
+                    "không phát hiện Pod hư để thay thế (REPLACE_POD). Ngắt mạch an toàn (Circuit Breaker - NO_ACTION) để tránh xóa nhầm Pod đang phục vụ tải."
                 )
             elif cause == "unknown" or getattr(conclusion, "evidence_status", None) == "INSUFFICIENT_EVIDENCE" or getattr(getattr(conclusion, "result", None), "evidence_status", None) == "INSUFFICIENT_EVIDENCE":
                 action = "NO_ACTION"
