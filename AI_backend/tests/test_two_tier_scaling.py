@@ -961,14 +961,14 @@ def test_storage_exhaustion_still_runs_cleanup_after_unrelated_restart_deploymen
 
 
 def test_healthy_high_rps_without_cpu_or_latency_strain_keeps_headroom_and_no_action():
-    """High RPS (82-155 RPS) with low CPU (<=24%), fast latency (<=58ms), and 0% 5xx must NOT trigger overload."""
+    """High RPS (82-155 RPS) and light lag (45 RPS, 45% CPU, 443ms) must NOT trigger overload."""
     from app.rca.models import is_traffic_overload_signal
 
-    assert is_traffic_overload_signal(82.0, 6.0, 18.0, req_threshold=150.0) is False
+    assert is_traffic_overload_signal(45.0, 45.0, 443.0, req_threshold=150.0) is False
     assert is_traffic_overload_signal(155.0, 24.0, 58.0, req_threshold=150.0) is False
-    assert is_traffic_overload_signal(67.0, 10.0, 220.0, req_threshold=150.0) is True
-    assert is_traffic_overload_signal(155.0, 70.0, 58.0, req_threshold=150.0) is True
-    assert is_traffic_overload_signal(65.0, 24.0, 58.0, http_5xx_rate=2.0) is True
+    assert is_traffic_overload_signal(67.0, 10.0, 620.0, req_threshold=150.0) is True
+    assert is_traffic_overload_signal(155.0, 78.0, 58.0, req_threshold=150.0) is True
+    assert is_traffic_overload_signal(65.0, 24.0, 58.0, http_5xx_rate=2.5) is True
 
     analyzer = PodCapacityAnalyzer()
     pods = [

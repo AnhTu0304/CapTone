@@ -18,7 +18,7 @@ export interface RuleThresholds {
 
 const DEFAULT_THRESHOLDS: RuleThresholds = {
   cpuScaleThreshold: 80.0,
-  latencyScaleThreshold: 200.0,
+  latencyScaleThreshold: 300.0,
   trafficRateThreshold: 150.0,
   trafficMaxReplicas: 4,
   ramCriticalThreshold: 85.0,
@@ -79,21 +79,21 @@ export class RuleEngineService {
     // 1. ANOMALY DETECTION (Deterministic Rule Evaluation)
     // =========================================================================
 
-    // Rule 1: High CPU + High Latency Saturation, or Latency Congestion (> 250ms with active CPU > 35%)
+    // Rule 1: High CPU + High Latency Saturation (CPU > 80% & Latency > 300ms, or CPU > 65% & Latency > 500ms)
     const isCpuLatencySaturation = (metrics.cpu > th.cpuScaleThreshold && metrics.latency > th.latencyScaleThreshold);
-    const isLatencyCongestion = (metrics.latency > 250.0 && metrics.cpu > 35.0);
+    const isLatencyCongestion = (metrics.latency > 500.0 && metrics.cpu > 65.0);
     if (isCpuLatencySaturation || isLatencyCongestion) {
       triggeredRules.push(
-        `Rule 1 [CPU+Latency]: cpu (${metrics.cpu.toFixed(1)}%) and latency (${metrics.latency.toFixed(1)}ms > 200ms)`
+        `Rule 1 [CPU+Latency]: cpu (${metrics.cpu.toFixed(1)}%) and latency (${metrics.latency.toFixed(1)}ms)`
       );
       anomalies.push('CPU_LATENCY_SATURATION');
     }
 
-    // Rule 2: Traffic Surge (only when high RPS causes CPU, Latency, or 5xx strain while pods <= max)
-    const trafficStrainedThresh = 40.0;
+    // Rule 2: Traffic Surge (only when > 60 RPS causes severe CPU > 75%, Latency > 600ms, or 5xx > 2% while pods <= max)
+    const trafficStrainedThresh = 60.0;
     const isTrafficWithStrain =
       metrics.request_rate > trafficStrainedThresh &&
-      (metrics.latency > 200.0 || metrics.cpu > 65.0 || metrics.http_5xx_rate > 1.0);
+      (metrics.latency > 600.0 || metrics.cpu > 75.0 || metrics.http_5xx_rate > 2.0);
     if (isTrafficWithStrain && metrics.replica_count <= th.trafficMaxReplicas) {
       triggeredRules.push(
         `Rule 2 [Traffic Surge]: request_rate (${metrics.request_rate.toFixed(1)} req/s) with latency ${metrics.latency.toFixed(1)}ms, cpu ${metrics.cpu.toFixed(1)}%, 5xx ${metrics.http_5xx_rate.toFixed(1)}%, replica count ${metrics.replica_count}`

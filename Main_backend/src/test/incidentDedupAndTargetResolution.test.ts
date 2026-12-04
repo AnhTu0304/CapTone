@@ -186,17 +186,16 @@ describe('Incident Deduplication, Rule 5 Delta Restarts & K8s Target Resolution'
     assert.strictEqual(resNet.severity, 'HIGH');
   });
 
-  test('Rule 2 [Traffic Surge] ignores high RPS (82-155 r/s) when CPU, latency and 5xx stay healthy, and triggers when paired with strain', () => {
-    const healthy82 = RuleEngineService.evaluate({
-      service_id: 'testagent4-store-app',
-      metrics: { ...baseMetrics, cpu: 6, latency: 18, request_rate: 82, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 3 },
+  test('Rule 1 & Rule 2 ignore light load (45% CPU / 45 rps / 443ms / 0% 5xx) and trigger only on severe emergency strain', () => {
+    const lightLag = RuleEngineService.evaluate({
+      service_id: 'ecommerce-store-app',
+      metrics: { ...baseMetrics, cpu: 45.46, latency: 443.0, request_rate: 45.4, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
       pod_status: 'Running',
       restart_delta: 0,
       active_pod_issue: false,
       k8s_events: [],
     });
-    assert.strictEqual(healthy82.is_anomalous, false);
-    assert.ok(!healthy82.anomalies.includes('TRAFFIC_SURGE'));
+    assert.strictEqual(lightLag.is_anomalous, false);
 
     const healthy155 = RuleEngineService.evaluate({
       service_id: 'testagent4-store-app',
@@ -211,7 +210,7 @@ describe('Incident Deduplication, Rule 5 Delta Restarts & K8s Target Resolution'
 
     const strainedLatency = RuleEngineService.evaluate({
       service_id: 'testagent4-store-app',
-      metrics: { ...baseMetrics, cpu: 15, latency: 250, request_rate: 67, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 3 },
+      metrics: { ...baseMetrics, cpu: 15, latency: 650, request_rate: 67, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 3 },
       pod_status: 'Running',
       restart_delta: 0,
       active_pod_issue: false,
@@ -222,7 +221,7 @@ describe('Incident Deduplication, Rule 5 Delta Restarts & K8s Target Resolution'
 
     const strainedCpu = RuleEngineService.evaluate({
       service_id: 'testagent4-store-app',
-      metrics: { ...baseMetrics, cpu: 70, latency: 58, request_rate: 155, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      metrics: { ...baseMetrics, cpu: 78, latency: 58, request_rate: 155, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
       pod_status: 'Running',
       restart_delta: 0,
       active_pod_issue: false,
@@ -233,7 +232,7 @@ describe('Incident Deduplication, Rule 5 Delta Restarts & K8s Target Resolution'
 
     const strained5xx = RuleEngineService.evaluate({
       service_id: 'testagent4-store-app',
-      metrics: { ...baseMetrics, cpu: 24, latency: 58, request_rate: 65, http_5xx_rate: 2.0, pod_restart_count: 0, replica_count: 2 },
+      metrics: { ...baseMetrics, cpu: 24, latency: 58, request_rate: 65, http_5xx_rate: 2.5, pod_restart_count: 0, replica_count: 2 },
       pod_status: 'Running',
       restart_delta: 0,
       active_pod_issue: false,
@@ -241,5 +240,16 @@ describe('Incident Deduplication, Rule 5 Delta Restarts & K8s Target Resolution'
     });
     assert.strictEqual(strained5xx.is_anomalous, true);
     assert.ok(strained5xx.anomalies.includes('TRAFFIC_SURGE'));
+
+    const r1Severe = RuleEngineService.evaluate({
+      service_id: 'ecommerce-store-app',
+      metrics: { ...baseMetrics, cpu: 68, latency: 520, request_rate: 15, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      pod_status: 'Running',
+      restart_delta: 0,
+      active_pod_issue: false,
+      k8s_events: [],
+    });
+    assert.strictEqual(r1Severe.is_anomalous, true);
+    assert.ok(r1Severe.anomalies.includes('CPU_LATENCY_SATURATION'));
   });
 });

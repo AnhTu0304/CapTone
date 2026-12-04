@@ -651,7 +651,7 @@ export const AIPipelineFlowCanvas = ({
       const err5xxLatest = rawLatest.http_5xx_rate || 0;
       map.request_rate = {
         ...map.request_rate,
-        isWarning: reqLatest > 40 && (latLatest > 200 || cpuLatest > 65 || err5xxLatest > 1),
+        isWarning: reqLatest > 60 && (latLatest > 600 || cpuLatest > 75 || err5xxLatest > 2),
       };
     }
     return map;
@@ -1267,7 +1267,7 @@ export const AIPipelineFlowCanvas = ({
       value: `${liveCpuVal.toFixed(0)}% / ${liveLatVal.toFixed(0)}ms`,
       triggered:
         isAgentConnected &&
-        ((liveCpuVal > 80 && liveLatVal > 200) || (liveLatVal > 250 && liveCpuVal > 35)),
+        ((liveCpuVal > 80 && liveLatVal > 300) || (liveLatVal > 500 && liveCpuVal > 65)),
     },
     {
       id: 'R2',
@@ -1277,8 +1277,8 @@ export const AIPipelineFlowCanvas = ({
       triggered:
         isAgentConnected &&
         Number(podCount) <= 4 &&
-        liveReqVal > 40 &&
-        (liveLatVal > 200 || liveCpuVal > 65 || live5xxVal > 1),
+        liveReqVal > 60 &&
+        (liveLatVal > 600 || liveCpuVal > 75 || live5xxVal > 2),
     },
     {
       id: 'R3',
@@ -1566,12 +1566,12 @@ export const AIPipelineFlowCanvas = ({
             {
               label: t('pipeline.inspector.ruleR1CpuNow'),
               value: t('pipeline.inspector.ruleR1CpuVal', { val: liveCpuVal.toFixed(1) }),
-              highlight: liveCpuVal > 80 || (liveCpuVal > 35 && liveLatVal > 250),
+              highlight: liveCpuVal > 80 || (liveCpuVal > 65 && liveLatVal > 500),
             },
             {
               label: t('pipeline.inspector.ruleR1LatNow'),
               value: t('pipeline.inspector.ruleR1LatVal', { val: liveLatVal.toFixed(0) }),
-              highlight: liveLatVal > 250 || (liveCpuVal > 80 && liveLatVal > 200),
+              highlight: liveLatVal > 500 || (liveCpuVal > 80 && liveLatVal > 300),
             },
             { label: t('pipeline.inspector.anomalyCode'), value: 'CPU_LATENCY_SATURATION' },
           ],
@@ -1584,7 +1584,7 @@ export const AIPipelineFlowCanvas = ({
             {
               label: t('pipeline.inspector.ruleR2ReqNow'),
               value: t('pipeline.inspector.ruleR2ReqVal', { val: liveReqVal.toFixed(1) }),
-              highlight: liveReqVal > 40 && (liveLatVal > 200 || liveCpuVal > 65 || live5xxVal > 1),
+              highlight: liveReqVal > 60 && (liveLatVal > 600 || liveCpuVal > 75 || live5xxVal > 2),
             },
             {
               label: t('pipeline.inspector.ruleR2PodsNow'),
@@ -1679,7 +1679,7 @@ export const AIPipelineFlowCanvas = ({
             value:
               cfg.key === 'request_rate'
                 ? t('pipeline.inspector.metricReqThreshold', {
-                    defaultValue: '> 40 Req/s (khi CPU > 65% / Latency > 200ms / 5xx > 1%)',
+                    defaultValue: '> 60 Req/s (khi CPU > 75% / Latency > 600ms / 5xx > 2%)',
                   })
                 : `> ${cfg.threshold} ${cfg.unit}`,
           },

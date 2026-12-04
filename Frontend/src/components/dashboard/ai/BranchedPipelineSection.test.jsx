@@ -736,7 +736,7 @@ describe('Diagram 2 Branched Pipeline Architecture (Full 01->03 + 4 Agents -> 16
     expect(screen.getByTestId('d2-rule-R2').style.border).toMatch(/#EF4444|rgb\(239, 68, 68\)/i);
     expect(screen.getByTestId('d2-rule-R1').style.border).toMatch(/#FED7AA|rgb\(254, 215, 170\)/i);
 
-    // Case 2: CPU 45% (>35%) & Latency 300ms (>250ms) triggers R1, low RPS (15) keeps R2 safe
+    // Case 2: CPU 68% (>65%) & Latency 520ms (>500ms) triggers R1, low RPS (15) keeps R2 safe
     fireEvent.click(screen.getByTestId('switch-diagram-1'));
     rerender(
       <AIPipelineFlowCanvas
@@ -746,7 +746,7 @@ describe('Diagram 2 Branched Pipeline Architecture (Full 01->03 + 4 Agents -> 16
         showExtendedPipeline={true}
         defaultViewMode="gru"
         podCount={2}
-        seriesSummaries={buildSummaries({ cpu: 45, latency: 300, requestRate: 15 })}
+        seriesSummaries={buildSummaries({ cpu: 68, latency: 520, requestRate: 15 })}
       />
     );
     expect(screen.getByText(/1\/6 Luật Vi Phạm/i)).toBeInTheDocument();
@@ -769,7 +769,7 @@ describe('Diagram 2 Branched Pipeline Architecture (Full 01->03 + 4 Agents -> 16
     );
     expect(screen.getByText(/0\/6 Luật Vi Phạm \(An toàn\)/i)).toBeInTheDocument();
 
-    // Case 4: High RPS (155 r/s) with healthy CPU (24%), Latency (58ms), and 0% 5xx keeps R2 and Metric 5 safe
+    // Case 4: Light strain (CPU 45%, Latency 443ms, 45 r/s) and high healthy RPS (155 r/s, 24% CPU, 58ms) keep 0/6 safe
     rerender(
       <AIPipelineFlowCanvas
         selectedService="ecommerce-store-app"
@@ -778,12 +778,12 @@ describe('Diagram 2 Branched Pipeline Architecture (Full 01->03 + 4 Agents -> 16
         showExtendedPipeline={true}
         defaultViewMode="gru"
         podCount={2}
-        seriesSummaries={buildSummaries({ cpu: 24, latency: 58, requestRate: 155 })}
+        seriesSummaries={buildSummaries({ cpu: 45, latency: 443, requestRate: 45 })}
       />
     );
     expect(screen.getByText(/0\/6 Luật Vi Phạm \(An toàn\)/i)).toBeInTheDocument();
 
-    // Case 5: High RPS (> 40 r/s) paired with latency/CPU strain (> 200ms or > 65%) triggers R2
+    // Case 5: High RPS (> 60 r/s) paired with heavy strain (> 600ms or > 75% CPU) triggers R2
     rerender(
       <AIPipelineFlowCanvas
         selectedService="ecommerce-store-app"
@@ -792,7 +792,7 @@ describe('Diagram 2 Branched Pipeline Architecture (Full 01->03 + 4 Agents -> 16
         showExtendedPipeline={true}
         defaultViewMode="gru"
         podCount={2}
-        seriesSummaries={buildSummaries({ cpu: 70, latency: 58, requestRate: 155 })}
+        seriesSummaries={buildSummaries({ cpu: 78, latency: 58, requestRate: 155 })}
       />
     );
     expect(screen.getByText(/1\/6 Luật Vi Phạm/i)).toBeInTheDocument();
@@ -876,7 +876,7 @@ describe('Diagram 2 Branched Pipeline Architecture (Full 01->03 + 4 Agents -> 16
     expect(screen.getByText('28%')).toBeInTheDocument();
     expect(screen.getByText('31%')).toBeInTheDocument();
 
-    // Once 45 r/s causes latency > 200ms (220ms), R2 fires cleanly even with CPU at 30%
+    // Once 65 r/s (> 60) causes heavy latency > 600ms (620ms), R2 fires cleanly even with CPU at 30%
     rerender(
       <AIPipelineFlowCanvas
         selectedService="ecommerce-store-app"
@@ -886,7 +886,7 @@ describe('Diagram 2 Branched Pipeline Architecture (Full 01->03 + 4 Agents -> 16
         defaultViewMode="gru"
         podCount={2}
         prediction={mockNormalPrediction}
-        seriesSummaries={buildSummaries({ cpu: 30, latency: 220, requestRate: 45 })}
+        seriesSummaries={buildSummaries({ cpu: 30, latency: 620, requestRate: 65 })}
       />
     );
     expect(screen.getByText(/1\/6 Luật Vi Phạm/i)).toBeInTheDocument();

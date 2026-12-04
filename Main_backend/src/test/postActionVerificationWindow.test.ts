@@ -652,9 +652,9 @@ describe('Post-action recovery verification window & pre-action sample filtering
     assert.strictEqual(
       TelemetryPipelineService.hasConsecutiveUrgentAnomalies('ecommerce-store-app', [
         { cpu: 18, ram: 40, disk: 10, latency: 40, request_rate: 12, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
-        { cpu: 45, ram: 42, disk: 10, latency: 290, request_rate: 85, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
-        { cpu: 62, ram: 44, disk: 10, latency: 410, request_rate: 120, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
-        { cpu: 78, ram: 46, disk: 10, latency: 520, request_rate: 145, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 68, ram: 42, disk: 10, latency: 520, request_rate: 85, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 75, ram: 44, disk: 10, latency: 610, request_rate: 120, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 82, ram: 46, disk: 10, latency: 720, request_rate: 145, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
       ]),
       true
     );
@@ -706,11 +706,11 @@ describe('Post-action recovery verification window & pre-action sample filtering
     );
   });
 
-  test('Rule 2 (Traffic Surge) ignores healthy high req/s (74ms/30% CPU/0% 5xx) and triggers at > 40 req/s with strain', () => {
+  test('Rule 2 (Traffic Surge) ignores healthy/light load and triggers at > 60 req/s with heavy strain', () => {
     assert.strictEqual(
       TelemetryPipelineService.hasConsecutiveUrgentAnomalies('ecommerce-store-app', [
-        { cpu: 30, ram: 35, disk: 12, latency: 74, request_rate: 155, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
-        { cpu: 28, ram: 35, disk: 12, latency: 78, request_rate: 154, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 45, ram: 35, disk: 12, latency: 443, request_rate: 45, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 30, ram: 35, disk: 12, latency: 78, request_rate: 155, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
         { cpu: 29, ram: 35, disk: 12, latency: 74, request_rate: 156, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
       ]),
       false
@@ -718,18 +718,18 @@ describe('Post-action recovery verification window & pre-action sample filtering
 
     assert.strictEqual(
       TelemetryPipelineService.hasConsecutiveUrgentAnomalies('ecommerce-store-app', [
-        { cpu: 30, ram: 35, disk: 12, latency: 220, request_rate: 45, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
-        { cpu: 30, ram: 35, disk: 12, latency: 240, request_rate: 46, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
-        { cpu: 30, ram: 35, disk: 12, latency: 230, request_rate: 45, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 30, ram: 35, disk: 12, latency: 620, request_rate: 65, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 30, ram: 35, disk: 12, latency: 640, request_rate: 66, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 30, ram: 35, disk: 12, latency: 630, request_rate: 65, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
       ]),
       true
     );
 
     assert.strictEqual(
       TelemetryPipelineService.hasConsecutiveUrgentAnomalies('ecommerce-store-app', [
-        { cpu: 70, ram: 35, disk: 12, latency: 74, request_rate: 62, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
-        { cpu: 68, ram: 35, disk: 12, latency: 76, request_rate: 65, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
-        { cpu: 69, ram: 35, disk: 12, latency: 74, request_rate: 60, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 78, ram: 35, disk: 12, latency: 74, request_rate: 62, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 76, ram: 35, disk: 12, latency: 76, request_rate: 65, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+        { cpu: 77, ram: 35, disk: 12, latency: 74, request_rate: 61, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
       ]),
       true
     );

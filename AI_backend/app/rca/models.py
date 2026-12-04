@@ -118,10 +118,12 @@ def is_traffic_overload_signal(
     req_threshold: float = 150.0,
     http_5xx_rate: float | None = None,
 ) -> bool:
-    """Classify high RPS as traffic overload only when paired with CPU, latency, or 5xx strain."""
-    del req_threshold  # kept for backward call-site compatibility; overload requires real resource/error strain
+    """Classify high RPS as traffic overload only when paired with severe CPU/latency/5xx strain."""
+    del req_threshold  # kept for backward call-site compatibility
     rps = float(request_rate or 0.0)
     cpu_val = float(cpu or 0.0)
     lat_val = float(latency or 0.0)
     err_val = float(http_5xx_rate or 0.0)
-    return rps > 40.0 and (lat_val >= 200.0 or cpu_val > 65.0 or err_val > 1.0)
+    if rps >= 500.0 and lat_val >= 200.0:
+        return True
+    return rps > 60.0 and (lat_val > 600.0 or cpu_val > 75.0 or err_val > 2.0)
