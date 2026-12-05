@@ -156,7 +156,7 @@ class EvidenceCollector:
     OOM_LOG_PATTERN = re.compile(r"oomkilled|out of memory|outofmemory|\boom\b|cannot allocate memory", re.I)
     DISK_LOG_PATTERN = re.compile(r"no space left|disk full", re.I)
     CONN_LOG_PATTERN = re.compile(
-        r"connection refused|connection reset|dependency.*(fail|timeout)|getaddrinfo ENOTFOUND|not ready yet|ECONNREFUSED|ETIMEDOUT|ConnectionRefused",
+        r"connection refused|connection reset|dependency.*(fail|timeout|failure)|upstream.*(error|fail|timeout|disconnect)|getaddrinfo ENOTFOUND|\bENOTFOUND\b|\bEAI_AGAIN\b|not ready yet|ECONNREFUSED|ETIMEDOUT|ConnectionRefused",
         re.I,
     )
     TIMEOUT_LOG_PATTERN = re.compile(r"timeout|timed out|context deadline exceeded", re.I)

@@ -194,13 +194,13 @@ export class TelemetryAggregatorService {
         ? new Date(latestHealRes.rows[0].target_completed_at)
         : null;
       if (targetHealAt && !isNaN(targetHealAt.getTime())) {
-        settlingCutoff = pickLaterDate(settlingCutoff, new Date(targetHealAt.getTime() + 45000));
+        settlingCutoff = pickLaterDate(settlingCutoff, new Date(targetHealAt.getTime() + 2000));
       }
       const depHealAt = latestHealRes.rows[0]?.dep_completed_at
         ? new Date(latestHealRes.rows[0].dep_completed_at)
         : null;
       if (depHealAt && !isNaN(depHealAt.getTime())) {
-        settlingCutoff = pickLaterDate(settlingCutoff, new Date(depHealAt.getTime() + 45000));
+        settlingCutoff = pickLaterDate(settlingCutoff, new Date(depHealAt.getTime() + 2000));
       }
 
       const resolvedIncRes = await pool.query(
