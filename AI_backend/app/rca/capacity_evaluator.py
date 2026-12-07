@@ -87,22 +87,33 @@ class PodCapacityAnalyzer:
         self.high_request_rate_threshold = high_request_rate_threshold
         self.throttled_threshold_pct = throttled_threshold_pct
 
-    def analyze(self, pods: list[PodInfo], service_latency_ms: float | None = None) -> PodCapacityAssessment:
+    def analyze(
+        self,
+        pods: list[PodInfo],
+        service_latency_ms: float | None = None,
+        allow_single_replica: bool = False,
+    ) -> PodCapacityAssessment:
         ready_pods = [
             p for p in pods
             if str(getattr(p, "status", "") or "").lower() == "running"
             and (getattr(p, "ready", True) is not False)
         ]
-        if len(ready_pods) < 2:
+        min_required_pods = 1 if allow_single_replica else 2
+        if len(ready_pods) < min_required_pods:
+            reason = (
+                "Không có Pod nào ở trạng thái Running/Ready để đánh giá năng lực."
+                if len(ready_pods) == 0
+                else "Workload có ít hơn 2 Pod sẵn sàng; không đủ dữ liệu đo lường để đối chiếu phân bổ tải giữa các Pod anh em."
+            )
             return PodCapacityAssessment(
                 has_headroom=False,
                 data_sufficient=False,
                 ready_count=len(ready_pods),
-                reason="Workload có ít hơn 2 Pod sẵn sàng; không đủ dữ liệu đo lường để đối chiếu phân bổ tải giữa các Pod anh em.",
+                reason=reason,
             )
 
         valid_telemetry_pods = [p for p in ready_pods if p.cpu_usage_pct is not None]
-        if len(valid_telemetry_pods) < 2:
+        if len(valid_telemetry_pods) < min_required_pods:
             return PodCapacityAssessment(
                 has_headroom=False,
                 data_sufficient=False,
@@ -174,13 +185,14 @@ class PodCapacityAnalyzer:
         avg_req = sum(getattr(p, 'request_rate', 0.0) or 0.0 for p in ready_pods) / max(1, len(ready_pods))
 
         # Imbalance exists when one pod is heavily loaded while others have significant headroom
-        imbalance = (max_cpu - min_cpu) >= 35.0
+        imbalance = (max_cpu - min_cpu) >= 35.0 if len(cpu_values) >= 2 else False
 
-        # Sufficient headroom exists if:
-        # 1. At least 1 pod is idle (< idle_cpu_threshold AND < normal latency)
-        # 2. Total aggregate headroom across siblings is at least 45% (equivalent to almost half a healthy pod)
-        # 3. Average request rate per pod does not exceed threshold OR cluster average CPU stays comfortably idle (< idle_cpu_threshold)
-        has_headroom = (len(idle_pods) >= 1) and (total_headroom >= 45.0) and (avg_req < self.high_request_rate_threshold or avg_cpu < self.idle_cpu_threshold)
+        # For single-replica workloads (1/1 Pod), headroom exists only if that pod itself is not overloaded.
+        # For multi-replica workloads, sufficient sibling headroom requires at least 1 idle sibling and >= 45% headroom.
+        if len(ready_pods) == 1:
+            has_headroom = len(overloaded_pods) == 0
+        else:
+            has_headroom = (len(idle_pods) >= 1) and (total_headroom >= 45.0) and (avg_req < self.high_request_rate_threshold or avg_cpu < self.idle_cpu_threshold)
 
         if has_headroom:
             reason = (
@@ -361,7 +373,11 @@ class TwoTierScalingEngine:
         proactive_overload: bool = False,
     ) -> TwoTierScalingResult:
         svc_lat_arg = float(getattr(service_metrics, "latency", 0.0) or 0.0) if service_metrics and getattr(service_metrics, "latency", None) is not None else None
-        pod_assessment = self.pod_analyzer.analyze(pods, service_latency_ms=svc_lat_arg)
+        pod_assessment = self.pod_analyzer.analyze(
+            pods,
+            service_latency_ms=svc_lat_arg,
+            allow_single_replica=(current_replicas == 1),
+        )
         node_assessment = self.node_validator.validate(
             nodes,
             requested_cpu_milli=requested_cpu_milli,

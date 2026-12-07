@@ -47,6 +47,7 @@ export const telemetryService = {
       limit = 200,
       page = 1,
       order = 'asc',
+      skipCount = false,
     } = params;
 
     const validOrgId =
@@ -71,6 +72,7 @@ export const telemetryService = {
     if (limit) queryParams.set('limit', String(limit));
     if (page) queryParams.set('page', String(page));
     if (order) queryParams.set('order', order);
+    if (skipCount) queryParams.set('skip_count', 'true');
     if (nodeName && nodeName !== 'ALL' && nodeName !== 'all') {
       queryParams.set('node_name', nodeName);
     }
@@ -816,6 +818,19 @@ export const telemetryService = {
         ws.close();
       }
     };
+  },
+
+  /**
+   * Lấy ngưỡng Rule Engine đang hiệu lực từ Backend
+   * GET /api/v1/rule-engine/thresholds
+   */
+  async getRuleThresholds() {
+    try {
+      const res = await request('/rule-engine/thresholds', { method: 'GET' });
+      return res?.data || res || null;
+    } catch {
+      return null;
+    }
   },
 };
 

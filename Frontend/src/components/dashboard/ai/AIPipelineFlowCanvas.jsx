@@ -1251,12 +1251,20 @@ export const AIPipelineFlowCanvas = ({
   const live5xxVal = parseFloat(liveMetrics.http_5xx_rate?.latest) || 0;
   const liveRestartsVal = parseFloat(liveMetrics.pod_restart_count?.latest) || 0;
 
+  const ruleTh = pipelineContext?.ruleThresholds || {};
+  const cpuScaleThresh = Number(ruleTh.cpuScaleThreshold) || 80;
+  const latScaleThresh = Number(ruleTh.latencyScaleThreshold) || 300;
+  const trafficMaxReplicas = Number(ruleTh.trafficMaxReplicas) || 4;
+  const ramCritThresh = Number(ruleTh.ramCriticalThreshold) || 85;
+  const http5xxThresh = Number(ruleTh.http5xxThreshold) || 5;
+  const diskCritThresh = Number(ruleTh.diskCriticalThreshold) || 85;
+
   const hasActiveOomSignal = Boolean(
     isAgentConnected &&
-      ((!isDbCacheService && liveRamVal > 85) ||
+      ((!isDbCacheService && liveRamVal > ramCritThresh) ||
         (openServiceIncidentsCount > 0 &&
           latestIncCauseText.includes('oom') &&
-          (liveRestartsVal > 0 || liveLatVal > 350 || live5xxVal > 5)))
+          (liveRestartsVal > 0 || liveLatVal > 350 || live5xxVal > http5xxThresh)))
   );
 
   const ruleEngineChecks = [
@@ -1267,7 +1275,9 @@ export const AIPipelineFlowCanvas = ({
       value: `${liveCpuVal.toFixed(0)}% / ${liveLatVal.toFixed(0)}ms`,
       triggered:
         isAgentConnected &&
-        ((liveCpuVal > 80 && liveLatVal > 300) || (liveLatVal > 500 && liveCpuVal > 65)),
+        (liveCpuVal >= 85 ||
+          (liveCpuVal > cpuScaleThresh && liveLatVal > latScaleThresh) ||
+          (liveLatVal > 500 && liveCpuVal > 65)),
     },
     {
       id: 'R2',
@@ -1276,8 +1286,8 @@ export const AIPipelineFlowCanvas = ({
       value: `${liveReqVal.toFixed(0)} r/s • ${isAgentConnected ? podCount : 0}p`,
       triggered:
         isAgentConnected &&
-        Number(podCount) <= 4 &&
-        liveReqVal > 60 &&
+        Number(podCount) <= trafficMaxReplicas &&
+        liveReqVal >= 60 &&
         (liveLatVal > 600 || liveCpuVal > 75 || live5xxVal > 2),
     },
     {
@@ -1292,7 +1302,7 @@ export const AIPipelineFlowCanvas = ({
       name: t('pipeline.rules.R4Name'),
       cond: t('pipeline.rules.R4Cond'),
       value: `${live5xxVal.toFixed(2)}%`,
-      triggered: isAgentConnected && live5xxVal > 5,
+      triggered: isAgentConnected && live5xxVal > http5xxThresh,
     },
     {
       id: 'R5',
@@ -1313,7 +1323,7 @@ export const AIPipelineFlowCanvas = ({
       name: t('pipeline.rules.R6Name'),
       cond: t('pipeline.rules.R6Cond'),
       value: `${liveDiskVal.toFixed(1)}%`,
-      triggered: isAgentConnected && liveDiskVal > 85,
+      triggered: isAgentConnected && liveDiskVal > diskCritThresh,
     },
   ];
   const triggeredRuleCount = ruleEngineChecks.filter((r) => r.triggered).length;
@@ -1351,6 +1361,7 @@ export const AIPipelineFlowCanvas = ({
         !isAutoActionDone &&
         autoActionStatus !== 'FAILED'));
   const isHitlActive = isAgentConnected && pendingApprovalsCount > 0;
+  const isHitlApprovedActive = isAgentConnected && Boolean(pipelineContext?.isHitlApprovedActive);
   const isAutoActionActive =
     !isHitlActive &&
     (isAutoActionInProgress ||
@@ -1493,8 +1504,8 @@ export const AIPipelineFlowCanvas = ({
         {
           id: 'edge-hitl-verify',
           color: '#0891B2',
-          active: isHitlActive,
-          animating: isHitlActive,
+          active: isHitlApprovedActive,
+          animating: isHitlApprovedActive,
           pathD: (() => {
             const start = { x: BRANCH_X + BRANCH_W, y: HITL_Y + HITL_H / 2 };
             const mx = start.x + (verifyInPort.x - start.x) * 0.5;
@@ -1506,8 +1517,8 @@ export const AIPipelineFlowCanvas = ({
         {
           id: 'edge-branch-verify-summary',
           color: '#0891B2',
-          active: isAutoActionActive || isHitlActive || isVerifyingInProgress,
-          animating: isAutoActionInProgress || isHitlActive || isVerifyingInProgress,
+          active: isAutoActionActive || isHitlApprovedActive || isVerifyingInProgress,
+          animating: isAutoActionInProgress || isHitlApprovedActive || isVerifyingInProgress,
           pathD: `M ${BRANCH_X + BRANCH_W} ${MAIN_MID_Y} L ${verifyInPort.x} ${verifyInPort.y}`,
         },
       ];
@@ -1566,7 +1577,7 @@ export const AIPipelineFlowCanvas = ({
             {
               label: t('pipeline.inspector.ruleR1CpuNow'),
               value: t('pipeline.inspector.ruleR1CpuVal', { val: liveCpuVal.toFixed(1) }),
-              highlight: liveCpuVal > 80 || (liveCpuVal > 65 && liveLatVal > 500),
+              highlight: liveCpuVal >= 85 || liveCpuVal > 80 || (liveCpuVal > 65 && liveLatVal > 500),
             },
             {
               label: t('pipeline.inspector.ruleR1LatNow'),
@@ -1584,7 +1595,7 @@ export const AIPipelineFlowCanvas = ({
             {
               label: t('pipeline.inspector.ruleR2ReqNow'),
               value: t('pipeline.inspector.ruleR2ReqVal', { val: liveReqVal.toFixed(1) }),
-              highlight: liveReqVal > 60 && (liveLatVal > 600 || liveCpuVal > 75 || live5xxVal > 2),
+              highlight: liveReqVal >= 60 && (liveLatVal > 600 || liveCpuVal > 75 || live5xxVal > 2),
             },
             {
               label: t('pipeline.inspector.ruleR2PodsNow'),
@@ -2793,6 +2804,8 @@ export const AIPipelineFlowCanvas = ({
               {rcaInEdges.map((edge) => (
                 <g key={edge.id}>
                   <path
+                    data-testid={edge.id}
+                    data-active={String(Boolean(edge.active))}
                     d={edge.pathD}
                     fill="none"
                     stroke={edge.isTriggered ? '#EF4444' : '#CBD5E1'}
@@ -2829,6 +2842,8 @@ export const AIPipelineFlowCanvas = ({
               {policyBranchEdges.map((edge) => (
                 <g key={edge.id}>
                   <path
+                    data-testid={edge.id}
+                    data-active={String(Boolean(edge.active))}
                     d={edge.pathD}
                     fill="none"
                     stroke={edge.active ? edge.color : '#CBD5E1'}
@@ -2848,6 +2863,8 @@ export const AIPipelineFlowCanvas = ({
               {branchToVerifyEdges.map((edge) => (
                 <g key={edge.id}>
                   <path
+                    data-testid={edge.id}
+                    data-active={String(Boolean(edge.active))}
                     d={edge.pathD}
                     fill="none"
                     stroke={edge.active ? edge.color : '#CBD5E1'}

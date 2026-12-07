@@ -225,6 +225,56 @@ class RecommendationAgent:
         "ROLLBACK_DEPLOYMENT", "CLEANUP_STORAGE", "TEMPORARY_IP_BLOCK", "DRAIN_NODE", "NO_ACTION",
     }
 
+    @staticmethod
+    def _resolve_underutilized_action(
+        kubernetes: KubernetesData,
+        desired_rep: int | None,
+        avail_rep: int | None,
+        metrics: MetricPoint | None = None,
+    ) -> tuple[Action, int | None, str]:
+        """Return safe scale-down action only when current replicas strictly exceed 2."""
+        target_name_lower = (
+            getattr(kubernetes, "workload_name", "")
+            or getattr(kubernetes, "pod_name", "")
+            or ""
+        ).lower()
+        workload_type_lower = (getattr(kubernetes, "workload_type", "") or "").lower()
+        is_daemonset = (
+            workload_type_lower == "daemonset"
+            or any(
+                getattr(getattr(p, "controller", None), "owner_kind", "").lower() == "daemonset"
+                or getattr(getattr(p, "controller", None), "workload_type", "").lower() == "daemonset"
+                for p in (getattr(kubernetes, "all_pods", None) or [])
+            )
+            or any(k in target_name_lower for k in ["node-exporter", "kube-proxy", "kindnet", "calico", "flannel", "cilium", "storage-provisioner"])
+        )
+        if is_daemonset:
+            return (
+                "NO_ACTION",
+                None,
+                "Workload là DaemonSet hoặc thành phần hạ tầng cố định theo Node; không thể thu hẹp số lượng Pod (SCALE_REPLICAS). Duy trì trạng thái vận hành hiện tại.",
+            )
+
+        effective_rep = desired_rep if (desired_rep is not None and desired_rep >= 1) else (
+            avail_rep if (avail_rep is not None and avail_rep >= 1) else (
+                len(getattr(kubernetes, "all_pods", None) or []) or (getattr(metrics, "replica_count", None) if metrics else None)
+            )
+        )
+        if effective_rep is None or effective_rep <= 2:
+            cur_txt = f"{effective_rep} Pod" if effective_rep is not None else "ngưỡng tối thiểu"
+            return (
+                "NO_ACTION",
+                effective_rep,
+                f"Workload hiện đang chạy ở {cur_txt} (<= 2 Pods tối thiểu an toàn); không thu hẹp thêm để đảm bảo tính sẵn sàng.",
+            )
+
+        target_replicas = max(2, effective_rep - 1)
+        return (
+            "SCALE_REPLICAS",
+            target_replicas,
+            f"Chỉ số tải ở mức thấp kéo dài; thu hẹp số lượng replica (về {target_replicas} replica) để tối ưu hóa tài nguyên",
+        )
+
     def recommend(
         self,
         conclusion: RCAConclusion,
@@ -247,8 +297,12 @@ class RecommendationAgent:
         preferred_pod_name: str | None = None
 
         desired_rep = kubernetes.desired_replicas
-        if kubernetes.deployment and kubernetes.deployment.desired_replicas is not None:
-            desired_rep = kubernetes.deployment.desired_replicas
+        avail_rep = kubernetes.available_replicas
+        if kubernetes.deployment:
+            if kubernetes.deployment.desired_replicas is not None:
+                desired_rep = kubernetes.deployment.desired_replicas
+            if kubernetes.deployment.available_replicas is not None:
+                avail_rep = kubernetes.deployment.available_replicas
 
         # ========================================================
         # BẬC THANG CẤP 1: Lựa chọn hành động ban đầu theo nguyên nhân
@@ -363,29 +417,12 @@ class RecommendationAgent:
             if two_tier_res.destination_node:
                 recommended_destination_node = two_tier_res.destination_node
         elif cause == "underutilized":
-            target_name_lower = (
-                getattr(kubernetes, "workload_name", "")
-                or getattr(kubernetes, "pod_name", "")
-                or ""
-            ).lower()
-            workload_type_lower = (getattr(kubernetes, "workload_type", "") or "").lower()
-            is_daemonset = (
-                workload_type_lower == "daemonset"
-                or any(
-                    getattr(getattr(p, "controller", None), "owner_kind", "").lower() == "daemonset"
-                    or getattr(getattr(p, "controller", None), "workload_type", "").lower() == "daemonset"
-                    for p in (getattr(kubernetes, "all_pods", None) or [])
-                )
-                or any(k in target_name_lower for k in ["node-exporter", "kube-proxy", "kindnet", "calico", "flannel", "cilium", "storage-provisioner"])
+            action, target_replicas, reason = self._resolve_underutilized_action(
+                kubernetes=kubernetes,
+                desired_rep=desired_rep,
+                avail_rep=avail_rep,
+                metrics=metrics,
             )
-            if is_daemonset:
-                action = "NO_ACTION"
-                reason = "Workload là DaemonSet hoặc thành phần hạ tầng cố định theo Node; không thể thu hẹp số lượng Pod (SCALE_REPLICAS). Duy trì trạng thái vận hành hiện tại."
-            else:
-                action = "SCALE_REPLICAS"
-                base_rep = desired_rep if (desired_rep is not None and desired_rep >= 2) else 2
-                target_replicas = max(2, base_rep - 1)
-                reason = f"Chỉ số tải ở mức thấp kéo dài; thu hẹp số lượng replica (về {target_replicas} replica) để tối ưu hóa tài nguyên"
         elif cause == "database_cache_utilization":
             action = "NO_ACTION"
             reason = "Mức RAM cao (~96%) là bộ nhớ đệm WiredTiger chuẩn của MongoDB. Duy trì giám sát an toàn, không can thiệp hạ tầng để đảm bảo tính sẵn sàng và hiệu năng cơ sở dữ liệu."
@@ -551,6 +588,19 @@ class RecommendationAgent:
             and (metrics is None or (metrics.http_5xx_rate < 5.0 and metrics.pod_restart_count == 0))
             and (reached_scale_ceiling or has_normal_latency or metrics is None)
         )
+        # Protect healthy app pods from blind RESTART_POD when ultra-low RPS (< 12 req/s), low CPU (< 25%),
+        # zero pod restarts, and high latency (>= 1000ms) point to downstream I/O or DB slow-query blocking.
+        healthy_low_rps_io_no_restart = bool(
+            all_pods_verified_healthy
+            and not has_direct_scale_err
+            and cause == "service_degradation"
+            and metrics is not None
+            and float(getattr(metrics, "request_rate", 0.0) or 0.0) < 12.0
+            and float(getattr(metrics, "cpu", 0.0) or 0.0) < 25.0
+            and float(getattr(metrics, "latency", 0.0) or 0.0) >= 1000.0
+            and float(getattr(metrics, "http_5xx_rate", 0.0) or 0.0) < 5.0
+            and int(getattr(metrics, "pod_restart_count", 0) or 0) == 0
+        )
 
         if (
             not is_untried_rollback
@@ -640,7 +690,7 @@ class RecommendationAgent:
             and not explicit_cb_early
             and cause != "underutilized"
         ):
-            if healthy_load_only_no_restart or "RESTART_POD" in blocked_set:
+            if healthy_load_only_no_restart or healthy_low_rps_io_no_restart or "RESTART_POD" in blocked_set:
                 action = "NO_ACTION"
                 local_cb_tripped = True
                 reason = (
@@ -714,6 +764,7 @@ class RecommendationAgent:
                     "RESTART_POD" not in blocked_set
                     and not explicit_cb_early
                     and not healthy_load_only_no_restart
+                    and not healthy_low_rps_io_no_restart
                 ):
                     action = "RESTART_POD"
                     reason = (
@@ -793,27 +844,12 @@ class RecommendationAgent:
                 "chuyển qua Audit để kiểm tra CNI/DNS/NetworkPolicy hoặc lưu lượng nguồn."
             )
         elif cause == "underutilized":
-            is_daemonset = (
-                workload_type_lower == "daemonset"
-                or any(
-                    getattr(getattr(p, "controller", None), "owner_kind", "").lower() == "daemonset"
-                    or getattr(getattr(p, "controller", None), "workload_type", "").lower() == "daemonset"
-                    for p in (getattr(kubernetes, "all_pods", None) or [])
-                )
-                or any(k in target_name_lower for k in ["node-exporter", "kube-proxy", "kindnet", "calico", "flannel", "cilium", "storage-provisioner"])
+            action, target_replicas, reason = self._resolve_underutilized_action(
+                kubernetes=kubernetes,
+                desired_rep=desired_rep,
+                avail_rep=avail_rep,
+                metrics=metrics,
             )
-            if is_daemonset:
-                action = "NO_ACTION"
-                reason = "Workload là DaemonSet hoặc thành phần hạ tầng cố định theo Node; không thể thu hẹp số lượng Pod (SCALE_REPLICAS). Duy trì trạng thái vận hành hiện tại."
-            elif desired_rep is not None and desired_rep <= 2:
-                action = "NO_ACTION"
-                target_replicas = desired_rep
-                reason = "Số lượng bản sao đã ở ngưỡng tối thiểu an toàn (2 Pods); hệ thống duy trì trạng thái ổn định, không thu hẹp thêm."
-            else:
-                action = "SCALE_REPLICAS"
-                base_rep = desired_rep if (desired_rep is not None and desired_rep >= 2) else 2
-                target_replicas = max(2, base_rep - 1)
-                reason = f"Chỉ số tải ở mức thấp kéo dài; thu hẹp số lượng replica (về {target_replicas} replica) để tối ưu hóa tài nguyên"
 
         # Safeguard: Never auto-scale StatefulSets / primary DBs (avoids 403 RBAC & replica-set quorum risk)
         is_stateful_or_primary_db = (

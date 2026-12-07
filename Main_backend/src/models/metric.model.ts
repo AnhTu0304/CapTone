@@ -114,6 +114,7 @@ export interface INodeMetricQueryFilter {
   page?: number;
   offset?: number;
   order?: 'asc' | 'desc';
+  skipCount?: boolean;
 }
 
 export interface INodeMetricsTimeseriesFilter {
@@ -521,9 +522,11 @@ export class MetricModel {
       LIMIT $${limitIdx} OFFSET $${offsetIdx};
     `;
 
-    // Khi chỉ lấy 1 bản ghi mới nhất (limit=1, offset=0 — dùng cho Dashboard KPI / snapshot),
-    // bỏ qua COUNT(*) toàn bảng để tránh quét hàng trăm nghìn dòng (~22s -> <1ms)
-    const skipExactCount = safeLimit === 1 && safeOffset === 0;
+    // Khi caller truyền skipCount (hoặc chỉ lấy 1 bản ghi mới nhất ở limit=1, offset=0),
+    // bỏ qua COUNT(*) toàn bảng và đọc dư +1 dòng để xác định has_more với độ trễ <5ms
+    const skipExactCount = Boolean(filter.skipCount) || (safeLimit === 1 && safeOffset === 0);
+    const queryLimit = skipExactCount ? safeLimit + 1 : safeLimit;
+    dataParams[limitIdx - 1] = queryLimit;
 
     const [countRes, res] = skipExactCount
       ? [null, await pool.query(dataQuery, dataParams)]
@@ -531,20 +534,22 @@ export class MetricModel {
           pool.query(countQuery, params),
           pool.query(dataQuery, dataParams),
         ]);
-    const total = skipExactCount ? res.rows.length : (countRes?.rows[0]?.total || 0);
+    const hasMoreFast = skipExactCount ? res.rows.length > safeLimit : false;
+    const rows = skipExactCount ? res.rows.slice(0, safeLimit) : res.rows;
+    const total = skipExactCount ? (safeOffset + rows.length + (hasMoreFast ? 1 : 0)) : (countRes?.rows[0]?.total || 0);
     const totalPages = Math.max(1, Math.ceil(total / safeLimit));
 
     return {
-      items: res.rows,
-      metrics: res.rows,
-      count: res.rows.length,
+      items: rows,
+      metrics: rows,
+      count: rows.length,
       pagination: {
         page: safePage,
         limit: safeLimit,
         offset: safeOffset,
         total,
         total_pages: totalPages,
-        has_more: safeOffset + res.rows.length < total,
+        has_more: skipExactCount ? hasMoreFast : (safeOffset + rows.length < total),
       },
     };
   }

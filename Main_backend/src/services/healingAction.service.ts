@@ -703,7 +703,7 @@ export class HealingActionService {
         execution_mode: 'AUTO',
         risk_level: 'LOW',
         confidence_threshold: 0.45,
-        cooldown_seconds: 120,
+        cooldown_seconds: 60,
         requires_approval: false,
         is_active: true,
         action_code: 'SCALE_REPLICAS',
@@ -716,7 +716,7 @@ export class HealingActionService {
         execution_mode: 'AUTO',
         risk_level: 'LOW',
         confidence_threshold: 0.55,
-        cooldown_seconds: 90,
+        cooldown_seconds: 60,
         requires_approval: false,
         is_active: true,
         action_code: 'RESTART_POD',
@@ -805,8 +805,45 @@ export class HealingActionService {
           );
         }
       }
+
+      // Khởi tạo sẵn bản ghi Rào chắn an toàn mặc định (cluster_safety_guards) cấp Tổ chức (cluster_id = NULL)
+      await this.seedDefaultSafetyGuardsForOrg(orgId, db);
     } catch (seedErr: any) {
       console.warn(`[HealingActionService] seedDefaultPoliciesForOrg failed for ${orgId}:`, seedErr?.message || seedErr);
+    }
+  }
+
+  /**
+   * Helper: Khởi tạo bản ghi Rào chắn an toàn (cluster_safety_guards) mặc định cấp Tổ chức (cluster_id = NULL)
+   * Giúp các Policy Engine & UI Safety Guards của Công ty/Tổ chức mới có sẵn cấu hình ngay từ đầu.
+   */
+  public static async seedDefaultSafetyGuardsForOrg(orgId: string, client?: any): Promise<void> {
+    if (!orgId) return;
+    const db = client || pool;
+
+    try {
+      const existingGuard = await db.query(
+        'SELECT id FROM cluster_safety_guards WHERE organization_id = $1 AND cluster_id IS NULL LIMIT 1;',
+        [orgId]
+      );
+      if (existingGuard.rows.length > 0) return;
+
+      const envRes = await db.query(
+        'SELECT id FROM environments WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 1;',
+        [orgId]
+      );
+      const envId = envRes.rows[0]?.id || null;
+
+      await db.query(
+        `INSERT INTO cluster_safety_guards (
+          organization_id, cluster_id, environment_id,
+          blast_radius_threshold, max_restarts, restart_time_window,
+          approval_timeout, cooldown_period, global_mode, created_at, updated_at
+        ) VALUES ($1, NULL, $2, 45, 2, 15, 30, 1, 'AUTONOMOUS', NOW(), NOW());`,
+        [orgId, envId]
+      );
+    } catch (err: any) {
+      console.warn(`[HealingActionService] seedDefaultSafetyGuardsForOrg failed for ${orgId}:`, err?.message || err);
     }
   }
 
@@ -1336,7 +1373,7 @@ export class HealingActionService {
         query += ` AND (cluster_id::text = $2::text OR cluster_id IS NULL) ORDER BY cluster_id NULLS LAST LIMIT 1`;
         params.push(clusterId);
       } else {
-        query += ` ORDER BY cluster_id NULLS LAST LIMIT 1`;
+        query += ` ORDER BY CASE WHEN cluster_id IS NULL THEN 0 ELSE 1 END ASC, updated_at DESC LIMIT 1`;
       }
 
       const res = await pool.query(query, params);
@@ -1392,6 +1429,35 @@ export class HealingActionService {
 
     const validClusterId = clusterId && clusterId !== 'all' ? clusterId : null;
     const validEnvId = envId && envId !== 'all' ? envId : null;
+
+    if (!validClusterId) {
+      const updateOrgGuardRes = await pool.query(
+        `UPDATE cluster_safety_guards SET
+           blast_radius_threshold = $2,
+           max_restarts = $3,
+           restart_time_window = $4,
+           approval_timeout = $5,
+           cooldown_period = $6,
+           global_mode = $7,
+           environment_id = COALESCE($8, environment_id),
+           updated_at = NOW()
+         WHERE organization_id = $1 AND cluster_id IS NULL
+         RETURNING *;`,
+        [
+          orgId,
+          blastRadiusThreshold,
+          maxRestarts,
+          restartTimeWindow,
+          approvalTimeout,
+          cooldownPeriod,
+          globalMode,
+          validEnvId,
+        ]
+      );
+      if (updateOrgGuardRes.rows.length > 0) {
+        return updateOrgGuardRes.rows[0];
+      }
+    }
 
     const query = `
       INSERT INTO cluster_safety_guards (

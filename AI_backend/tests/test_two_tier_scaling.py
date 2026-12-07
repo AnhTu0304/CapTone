@@ -109,8 +109,9 @@ def test_node_capacity_validator_empty_nodes_failsafe():
     assert "Thiếu thông tin danh sách Node" in res.reason
 
 
-def test_two_tier_scaling_decision_insufficient_data():
-    """Scenario 6: When only 1 pod is provided, TwoTierScalingEngine enters Fail-Safe NO_ACTION."""
+def test_two_tier_scaling_decision_single_replica_and_insufficient_data():
+    """Scenario 6: Single-replica (1/1) overloaded pod scales 1->2 when node has space;
+    multi-replica deployment missing sibling telemetry still enters Fail-Safe NO_ACTION."""
     engine = TwoTierScalingEngine()
     pods = [
         PodInfo(pod_name="cart-1", status="Running", ready=True, cpu_usage_pct=95.0),
@@ -118,10 +119,22 @@ def test_two_tier_scaling_decision_insufficient_data():
     nodes = [
         NodeInfo(node_name="worker-1", status="Ready", conditions=NodeConditions(Ready=True), free_memory_bytes=4 * 1024 * 1024 * 1024),
     ]
-    res = engine.evaluate_scaling(pods=pods, nodes=nodes, current_replicas=1)
-    assert res.decision == "INSUFFICIENT_CAPACITY_DATA"
-    assert res.recommended_action == "NO_ACTION"
-    assert "Kích hoạt cơ chế an toàn" in res.reason
+    res_single = engine.evaluate_scaling(pods=pods, nodes=nodes, current_replicas=1)
+    assert res_single.decision == "SCALE_UP_APPROVED"
+    assert res_single.recommended_action == "SCALE_REPLICAS"
+    assert res_single.target_replicas == 3  # >=92% severe surge steps +2 when 2 pods fit
+
+    pods_moderate = [
+        PodInfo(pod_name="cart-1", status="Running", ready=True, cpu_usage_pct=85.0, latency_ms=400.0),
+    ]
+    res_mod = engine.evaluate_scaling(pods=pods_moderate, nodes=nodes, current_replicas=1)
+    assert res_mod.decision == "SCALE_UP_APPROVED"
+    assert res_mod.target_replicas == 2
+
+    res_missing_sibling = engine.evaluate_scaling(pods=pods, nodes=nodes, current_replicas=2)
+    assert res_missing_sibling.decision == "INSUFFICIENT_CAPACITY_DATA"
+    assert res_missing_sibling.recommended_action == "NO_ACTION"
+    assert "Kích hoạt cơ chế an toàn" in res_missing_sibling.reason
 
 
 def test_two_tier_scaling_decision_scale_up_approved():
@@ -148,38 +161,44 @@ def test_two_tier_scaling_decision_scale_up_approved():
     assert "Scale Up" in res.reason
 
 
-def test_recommendation_agent_insufficient_data_safety_blocks_scaling():
-    """Scenario 8: If telemetry has fewer than 2 pods, RecommendationAgent does NOT blindly scale.
-
-    Must return NO_ACTION and caution reason.
-    """
+def test_recommendation_agent_single_replica_scales_while_missing_sibling_blocks():
+    """Scenario 8: 1/1 overloaded pod scales out safely; multi-replica missing sibling telemetry stays NO_ACTION."""
     agent = RecommendationAgent()
     root_result = RootCauseResult(
-        cause="Traffic overload",
-        confidence=0.92,
-        severity="HIGH",
+        cause="CPU saturation",
+        confidence=0.85,
+        severity="MEDIUM",
         evidence_status="CONFIRMED",
     )
     rca = RCAConclusion(
         result=root_result,
-        evidence=["Traffic surge detected"],
-        cause_code="traffic_overload",
-        explanation="Traffic surge detected",
+        evidence=["CPU saturation detected"],
+        cause_code="cpu_saturation",
+        explanation="CPU saturation detected",
     )
-    # Only 1 pod supplied
-    k8s = KubernetesData(
+    node_list = [
+        NodeInfo(node_name="node-1", status="Ready", conditions=NodeConditions(Ready=True), free_memory_bytes=6 * 1024 * 1024 * 1024),
+    ]
+    k8s_single = KubernetesData(
         desired_replicas=1,
         available_replicas=1,
-        all_pods=[
-            PodInfo(pod_name="api-1", status="Running", ready=True, cpu_usage_pct=95.0),
-        ],
-        nodes=[
-            NodeInfo(node_name="node-1", status="Ready", conditions=NodeConditions(Ready=True), free_memory_bytes=6 * 1024 * 1024 * 1024),
-        ],
+        all_pods=[PodInfo(pod_name="api-1", status="Running", ready=True, cpu_usage_pct=95.0)],
+        nodes=node_list,
     )
-    rec = agent.recommend(conclusion=rca, kubernetes=k8s)
-    assert rec.action == "NO_ACTION"
-    assert "Kích hoạt cơ chế an toàn" in rec.reason
+    rec_single = agent.recommend(conclusion=rca, kubernetes=k8s_single)
+    assert rec_single.action == "SCALE_REPLICAS"
+    assert rec_single.action_parameters is not None
+    assert rec_single.action_parameters.target_replicas >= 2
+
+    k8s_missing = KubernetesData(
+        desired_replicas=3,
+        available_replicas=3,
+        all_pods=[PodInfo(pod_name="api-1", status="Running", ready=True, cpu_usage_pct=95.0)],
+        nodes=node_list,
+    )
+    rec_missing = agent.recommend(conclusion=rca, kubernetes=k8s_missing)
+    assert rec_missing.action == "NO_ACTION"
+    assert "Kích hoạt cơ chế an toàn" in rec_missing.reason
 
 
 def test_recommendation_agent_two_tier_headroom_integration():
@@ -1046,7 +1065,8 @@ def test_ai_traffic_overload_prediction_at_moderate_cpu_triggers_scale_up():
         ("TRAFFIC_OVERLOAD", 0.92, 28.9, 75.0, 108.4, 2, "traffic_overload"),
         # Rising CPU >= 30% + TRAFFIC_OVERLOAD >= 78% even with modest RPS & latency -> traffic_overload & scale 2->3
         ("TRAFFIC_OVERLOAD", 0.78, 34.0, 60.0, 40.0, 2, "traffic_overload"),
-        # Rising Latency >= 80ms + CPU_OVERLOAD >= 91% even at CPU=26% -> cpu_saturation & scale 2->3
+        # Rising Latency >= 80ms + CPU_OVERLOAD >= 82% even at CPU=26% -> cpu_saturation & scale 2->3
+        ("CPU_OVERLOAD", 0.82, 26.0, 95.0, 30.0, 2, "cpu_saturation"),
         ("CPU_OVERLOAD", 0.91, 26.0, 95.0, 30.0, 2, "cpu_saturation"),
     ],
 )
@@ -1059,7 +1079,7 @@ def test_proactive_muc1_ai_overload_with_rising_load_scales_up(
     pods: int,
     expected_cause: str,
 ):
-    """Mức 1: AI forecast >= threshold (TRAFFIC 0.78 / CPU 0.91) + rising load (CPU>=30 | Lat>=80 | RPS>=80&Pods<=3) concludes overload & scales +1."""
+    """Mức 1: AI forecast >= threshold (TRAFFIC 0.78 / CPU 0.82) + rising load (CPU>=30 | Lat>=80 | RPS>=80&Pods<=3) concludes overload & scales +1."""
     from app.agents.historical_incident_agent import HistoricalContext
     from app.agents.kubernetes_agent import KubernetesEventAgent
     from app.agents.log_agent import LogAnalysisAgent
@@ -1186,3 +1206,194 @@ def test_proactive_muc1_does_not_trigger_when_metrics_completely_idle():
     assert conclusion.proactive_ai_overload is False
     rec = RecommendationAgent().recommend(conclusion=conclusion, kubernetes=k8s, historical=HistoricalContext(), metrics=metrics)
     assert rec.action == "NO_ACTION"
+
+
+def test_underutilized_never_scales_down_at_or_below_two_replicas():
+    """Ensure 1-pod or 2-pod workloads never receive a bogus 'scale down to 2' recommendation."""
+    agent = RecommendationAgent()
+    rca = RCAConclusion(
+        result=RootCauseResult(cause="Workload underutilized (scale down opportunity)", confidence=0.88, severity="LOW", evidence_status="CONFIRMED"),
+        evidence=["Low CPU"],
+        cause_code="underutilized",
+        explanation="Low CPU",
+    )
+    for rep in (1, 2):
+        k8s = KubernetesData(
+            desired_replicas=rep,
+            available_replicas=rep,
+            all_pods=[PodInfo(pod_name=f"api-{i}", status="Running", ready=True, cpu_usage_pct=2.0) for i in range(rep)],
+        )
+        rec = agent.recommend(conclusion=rca, kubernetes=k8s)
+        assert rec.action == "NO_ACTION"
+
+    k8s_none = KubernetesData(
+        desired_replicas=None,
+        available_replicas=None,
+        all_pods=[PodInfo(pod_name="api-0", status="Running", ready=True, cpu_usage_pct=2.0)],
+    )
+    assert agent.recommend(conclusion=rca, kubernetes=k8s_none).action == "NO_ACTION"
+
+    k8s_four = KubernetesData(
+        desired_replicas=4,
+        available_replicas=4,
+        all_pods=[PodInfo(pod_name=f"api-{i}", status="Running", ready=True, cpu_usage_pct=2.0) for i in range(4)],
+    )
+    rec_four = agent.recommend(conclusion=rca, kubernetes=k8s_four)
+    assert rec_four.action == "SCALE_REPLICAS"
+    assert rec_four.action_parameters.target_replicas == 3
+
+
+def test_prediction_service_suppresses_flat_steady_cpu_false_positive_and_preserves_rising_ramp():
+    """Ensure flat ~49% steady CPU does not false-fire CPU_OVERLOAD=0.99 while rising CPU spikes still trigger >=0.82."""
+    import tempfile
+    from pathlib import Path
+    import torch
+    from app.models.gru import ModelConfig, MultiHeadGRU
+    from app.schemas.prediction import GRUMetricPoint
+    from app.services.evaluation_service import FEATURES
+    from app.services.prediction_service import PredictionService
+
+    cfg = ModelConfig(hidden_size=8, num_layers=1, dropout=0.0, shared_size=8, num_risks=7)
+    model = MultiHeadGRU(cfg)
+    risks = [
+        "cpu_overload",
+        "oom",
+        "disk_full",
+        "high_latency",
+        "http_5xx_spike",
+        "traffic_overload",
+        "scale_down_candidate",
+    ]
+    with torch.no_grad():
+        for p in model.parameters():
+            p.zero_()
+        # Simulate model bias pushing CPU_OVERLOAD raw probability to ~0.95 (logit=3.0)
+        model.risk_heads[0].bias.fill_(3.0)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        ckpt_path = Path(tmp_dir) / "dummy_cpu_guard.pth"
+        torch.save(
+            {
+                "model_state_dict": model.state_dict(),
+                "model_config": {
+                    "input_size": cfg.input_size,
+                    "hidden_size": cfg.hidden_size,
+                    "num_layers": cfg.num_layers,
+                    "dropout": cfg.dropout,
+                    "shared_size": cfg.shared_size,
+                    "num_risks": cfg.num_risks,
+                },
+                "feature_names": FEATURES,
+                "risk_names": risks,
+                "scaler_mean": [0.0] * 8,
+                "scaler_std": [1.0] * 8,
+                "sequence_length": 12,
+                "risk_threshold": 0.70,
+                "per_risk_thresholds": {
+                    "cpu_overload": 0.91,
+                    "oom": 0.96,
+                    "disk_full": 0.66,
+                    "high_latency": 0.58,
+                    "http_5xx_spike": 0.85,
+                    "traffic_overload": 0.78,
+                    "scale_down_candidate": 0.90,
+                },
+            },
+            ckpt_path,
+        )
+
+        svc = PredictionService(ckpt_path)
+        assert svc.public_thresholds["CPU_OVERLOAD"] == 0.82
+
+        flat_seq = [
+            GRUMetricPoint(cpu=49.0 + (i % 2), ram=12.0, disk=40.0, request_rate=60.0, latency=30.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=3)
+            for i in range(12)
+        ]
+        flat_res = svc.predict("computernat-web", flat_seq)
+        assert all(r.risk_type != "CPU_OVERLOAD" for r in flat_res.detected_risks)
+        assert flat_res.risk_outputs["CPU_OVERLOAD"].confidence <= 0.25
+
+        ramp_seq = [
+            GRUMetricPoint(cpu=5.0 if i < 6 else 48.0, ram=12.0, disk=40.0, request_rate=60.0, latency=30.0, http_5xx_rate=0.0, pod_restart_count=0, replica_count=2)
+            for i in range(12)
+        ]
+        ramp_res = svc.predict("computernat-web", ramp_seq)
+        assert any(r.risk_type == "CPU_OVERLOAD" for r in ramp_res.detected_risks)
+        assert ramp_res.risk_outputs["CPU_OVERLOAD"].confidence >= 0.82
+
+
+def test_l21_low_rps_external_io_wait_protects_app_pod_from_restart():
+    """Low RPS (<12), low CPU (<25%), 0 restarts, high latency (>=1000ms) must trip Circuit Breaker NO_ACTION instead of RESTART_POD."""
+    from app.agents.historical_incident_agent import HistoricalContext
+    from app.schemas.metrics import MetricPoint
+    from app.schemas.rca import ActionHistoryContext, ActionHistoryItem
+
+    agent = RecommendationAgent()
+    k8s_3pods = KubernetesData(
+        namespace="test-lab",
+        workload_name="testagent4-store-app",
+        workload_type="Deployment",
+        desired_replicas=3,
+        available_replicas=3,
+        pod_status="Running",
+        restart_count=0,
+        all_pods=[
+            PodInfo(pod_name="store-1", status="Running", ready=True, cpu_usage_pct=11.0, latency_ms=1900.0, request_rate=2.0),
+            PodInfo(pod_name="store-2", status="Running", ready=True, cpu_usage_pct=12.0, latency_ms=1950.0, request_rate=2.0),
+            PodInfo(pod_name="store-3", status="Running", ready=True, cpu_usage_pct=10.0, latency_ms=1880.0, request_rate=2.0),
+        ],
+        nodes=[
+            NodeInfo(node_name="minikube-m02", status="Ready", conditions=NodeConditions(Ready=True), free_memory_bytes=6 * 1024 * 1024 * 1024),
+        ],
+    )
+    rca_latency = RCAConclusion(
+        result=RootCauseResult(cause="Service performance degradation", confidence=0.82, severity="HIGH", evidence_status="PROBABLE"),
+        evidence=["Latency 1950ms", "Low CPU 11%"],
+        cause_code="service_degradation",
+        explanation="Downstream DB slow query wait",
+    )
+    hist_one_scale = ActionHistoryContext(
+        consecutive_failures=1,
+        circuit_breaker_tripped=False,
+        blocked_actions=[],
+        history=[ActionHistoryItem(action="SCALE_REPLICAS", result="FAILED", failure_reason="Hậu kiểm thất bại: Độ trễ 1950ms")],
+    )
+    rec = agent.recommend(
+        conclusion=rca_latency,
+        kubernetes=k8s_3pods,
+        historical=HistoricalContext(),
+        previous_action="SCALE_REPLICAS",
+        previous_action_result="FAILED",
+        action_history=hist_one_scale,
+        metrics=MetricPoint(cpu=11.5, ram=49.0, disk=12.0, latency=1950.0, request_rate=5.8, http_5xx_rate=0.5, pod_restart_count=0, replica_count=3),
+    )
+    assert rec.action == "NO_ACTION"
+    assert "Circuit Breaker" in rec.reason
+
+
+def test_l19_cpu_starvation_timeout_5xx_prioritizes_cpu_saturation():
+    """CPU >= 90% without crash logs and 0 restarts must diagnose cpu_saturation rather than application_failure."""
+    from app.rca.cause_evaluator import CauseEvaluator
+    from app.rca.models import EvidenceItem, EvidenceSource, EvidenceType, ValidationResult
+    from app.schemas.metrics import MetricPoint
+    from app.schemas.rca import RCARequest
+
+    evaluator = CauseEvaluator()
+    payload = RCARequest(
+        service_id="testagent4-store-app",
+        metrics=MetricPoint(cpu=99.0, ram=34.0, disk=12.0, latency=567.0, request_rate=18.0, http_5xx_rate=49.3, pod_restart_count=0, replica_count=2),
+    )
+    k8s = KubernetesData(namespace="test-lab", workload_name="testagent4-store-app", pod_status="Running", restart_count=0)
+    validation = ValidationResult(
+        is_valid=True,
+        valid_evidences=[
+            EvidenceItem(source=EvidenceSource.METRICS, evidence_type=EvidenceType.HIGH_HTTP_5XX_RATE, target_resource="deployment/testagent4-store-app", target_uid="uid-store", timestamp=None, value=49.3, description="HTTP 5xx 49.3%"),
+            EvidenceItem(source=EvidenceSource.METRICS, evidence_type=EvidenceType.HIGH_CPU_USAGE, target_resource="deployment/testagent4-store-app", target_uid="uid-store", timestamp=None, value=99.0, description="CPU 99.0%"),
+        ],
+    )
+    res = evaluator.evaluate(
+        validation_result=validation,
+        kubernetes_raw=k8s,
+        payload=payload,
+    )
+    assert res.cause_code == "cpu_saturation"

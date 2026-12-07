@@ -79,20 +79,21 @@ export class RuleEngineService {
     // 1. ANOMALY DETECTION (Deterministic Rule Evaluation)
     // =========================================================================
 
-    // Rule 1: High CPU + High Latency Saturation (CPU > 80% & Latency > 300ms, or CPU > 65% & Latency > 500ms)
+    // Rule 1: Critical CPU saturation (CPU >= 85%, aligned with RecoveryVerificationService) OR High CPU + Latency Congestion
+    const isCpuCriticalSaturation = metrics.cpu >= 85.0;
     const isCpuLatencySaturation = (metrics.cpu > th.cpuScaleThreshold && metrics.latency > th.latencyScaleThreshold);
     const isLatencyCongestion = (metrics.latency > 500.0 && metrics.cpu > 65.0);
-    if (isCpuLatencySaturation || isLatencyCongestion) {
+    if (isCpuCriticalSaturation || isCpuLatencySaturation || isLatencyCongestion) {
       triggeredRules.push(
         `Rule 1 [CPU+Latency]: cpu (${metrics.cpu.toFixed(1)}%) and latency (${metrics.latency.toFixed(1)}ms)`
       );
       anomalies.push('CPU_LATENCY_SATURATION');
     }
 
-    // Rule 2: Traffic Surge (only when > 60 RPS causes severe CPU > 75%, Latency > 600ms, or 5xx > 2% while pods <= max)
+    // Rule 2: Traffic Surge (only when >= 60 RPS causes severe CPU > 75%, Latency > 600ms, or 5xx > 2% while pods <= max)
     const trafficStrainedThresh = 60.0;
     const isTrafficWithStrain =
-      metrics.request_rate > trafficStrainedThresh &&
+      metrics.request_rate >= trafficStrainedThresh &&
       (metrics.latency > 600.0 || metrics.cpu > 75.0 || metrics.http_5xx_rate > 2.0);
     if (isTrafficWithStrain && metrics.replica_count <= th.trafficMaxReplicas) {
       triggeredRules.push(

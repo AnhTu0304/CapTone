@@ -75,8 +75,11 @@ class PredictionService:
             self.thresholds = {risk: self.threshold for risk in self.risk_names}
         if any(not 0.0 <= value <= 1.0 for value in self.thresholds.values()):
             raise ValueError("Checkpoint per-risk thresholds must be between 0 and 1")
-        if "scale_down_candidate" in self.thresholds:
-            self.thresholds["scale_down_candidate"] = 0.70
+        if threshold_override is None:
+            if "cpu_overload" in self.thresholds:
+                self.thresholds["cpu_overload"] = min(float(self.thresholds["cpu_overload"]), 0.82)
+            if "scale_down_candidate" in self.thresholds:
+                self.thresholds["scale_down_candidate"] = 0.70
         self.public_thresholds = {
             PUBLIC_RISKS[risk]: round(self.thresholds[risk], 4)
             for risk in self.risk_names
@@ -112,7 +115,26 @@ class PredictionService:
         for index, model_risk in enumerate(self.risk_names):
             confidence = float(probabilities[index])
             public_risk = PUBLIC_RISKS[model_risk]
-            if public_risk == "SCALE_DOWN_CANDIDATE" and sequence:
+            if public_risk == "CPU_OVERLOAD" and sequence:
+                recent_pts = sequence[-min(6, len(sequence)):]
+                early_pts = sequence[:max(1, len(sequence) - len(recent_pts))]
+                max_cpu = max(p.cpu for p in sequence)
+                recent_avg_cpu = sum(p.cpu for p in recent_pts) / len(recent_pts)
+                early_avg_cpu = sum(p.cpu for p in early_pts) / len(early_pts)
+                cpu_rise = recent_avg_cpu - early_avg_cpu
+                max_lat = max(p.latency for p in sequence)
+                avg_5xx = sum(p.http_5xx_rate for p in sequence) / len(sequence)
+                last_rep = recent_pts[-1].replica_count
+                if (
+                    last_rep >= 2
+                    and max_cpu < 60.0
+                    and recent_avg_cpu < 55.0
+                    and cpu_rise < 8.0
+                    and max_lat < 150.0
+                    and avg_5xx < 1.0
+                ):
+                    confidence = min(confidence, 0.25)
+            elif public_risk == "SCALE_DOWN_CANDIDATE" and sequence:
                 recent_pts = sequence[-min(6, len(sequence)):]
                 avg_cpu = sum(p.cpu for p in recent_pts) / len(recent_pts)
                 max_cpu = max(p.cpu for p in recent_pts)

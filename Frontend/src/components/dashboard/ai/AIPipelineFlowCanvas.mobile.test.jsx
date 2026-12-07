@@ -52,6 +52,51 @@ describe('AIPipelineFlowCanvas Mobile Vertical Flow Mode', () => {
     expect(screen.getByText('CPU (%)')).toBeInTheDocument();
   });
 
+  test('keeps edge-hitl-verify inactive while HITL approvals are pending and activates only when approved/executing', () => {
+    mockObservedWidth = 1440;
+    mockObservedHeight = 900;
+
+    const { rerender } = render(
+      <AIPipelineFlowCanvas
+        selectedService="testagent4-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={2}
+        pipelineContext={{
+          pendingServiceApprovalsCount: 19,
+          isHitlApprovedActive: false,
+          openServiceIncidentsCount: 1,
+          recoveryStats: { totalActions: 100, succeededCount: 55, failedCount: 36, verifyingCount: 0, runningCount: 0 },
+        }}
+      />
+    );
+
+    expect(screen.getByTestId('edge-branch-verify-summary')).toHaveAttribute('data-active', 'false');
+    fireEvent.click(screen.getByRole('button', { name: /Mở rộng tất cả/i }));
+    expect(screen.getByTestId('edge-hitl-verify')).toHaveAttribute('data-active', 'false');
+
+    rerender(
+      <AIPipelineFlowCanvas
+        selectedService="testagent4-store-app"
+        isAgentConnected={true}
+        isFullScreen={true}
+        showExtendedPipeline={true}
+        defaultViewMode="gru"
+        podCount={2}
+        pipelineContext={{
+          pendingServiceApprovalsCount: 0,
+          isHitlApprovedActive: true,
+          openServiceIncidentsCount: 1,
+          recoveryStats: { totalActions: 100, succeededCount: 55, failedCount: 36, verifyingCount: 1, runningCount: 0 },
+        }}
+      />
+    );
+
+    expect(screen.getByTestId('edge-hitl-verify')).toHaveAttribute('data-active', 'true');
+  });
+
   test('supports Diagram 2 vertical stages and switching to horizontal canvas on mobile', () => {
     render(
       <AIPipelineFlowCanvas

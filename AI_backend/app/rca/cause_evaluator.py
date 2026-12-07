@@ -827,7 +827,30 @@ class CauseEvaluator:
                 or kubernetes_raw.available_replicas == kubernetes_raw.desired_replicas
             )
         )
-        if has_5xx and not is_idle_probe_blip:
+        cpu_val = payload.metrics.cpu if (payload and payload.metrics) else None
+        lat_val = float(getattr(payload.metrics, "latency", 0.0) or 0.0) if (payload and payload.metrics) else 0.0
+        rps_val = float(getattr(payload.metrics, "request_rate", 0.0) or 0.0) if (payload and payload.metrics) else 0.0
+        proactive_cpu_pred, proactive_traffic_pred, _ = evaluate_proactive_ai_overload(
+            prediction=prediction,
+            metrics=payload.metrics if payload else None,
+            current_replicas=int(overload_rep),
+        )
+        has_cpu_overload_pred = bool(
+            prediction
+            and prediction.detected_risks
+            and any(
+                r.risk_type == "CPU_OVERLOAD" and (getattr(r, "confidence", 0) or 0) >= 0.70
+                for r in prediction.detected_risks
+            )
+        )
+        is_cpu_starvation_5xx = bool(
+            not has_crash_log
+            and (restart_count or 0) == 0
+            and cpu_val is not None
+            and cpu_val >= 85.0
+            and (has_cpu_overload_pred or EvidenceType.HIGH_CPU_USAGE in ev_types or cpu_val >= 90.0)
+        )
+        if has_5xx and not is_idle_probe_blip and not is_cpu_starvation_5xx:
             for_items = [
                 e.description for e in valid_evs
                 if e.evidence_type == EvidenceType.HIGH_HTTP_5XX_RATE
@@ -849,22 +872,6 @@ class CauseEvaluator:
         # ----------------------------------------------------
         # 5. EVALUATE: CPU_SATURATION
         # ----------------------------------------------------
-        cpu_val = payload.metrics.cpu if (payload and payload.metrics) else None
-        lat_val = float(getattr(payload.metrics, "latency", 0.0) or 0.0) if (payload and payload.metrics) else 0.0
-        rps_val = float(getattr(payload.metrics, "request_rate", 0.0) or 0.0) if (payload and payload.metrics) else 0.0
-        proactive_cpu_pred, proactive_traffic_pred, _ = evaluate_proactive_ai_overload(
-            prediction=prediction,
-            metrics=payload.metrics if payload else None,
-            current_replicas=int(overload_rep),
-        )
-        has_cpu_overload_pred = bool(
-            prediction
-            and prediction.detected_risks
-            and any(
-                r.risk_type == "CPU_OVERLOAD" and (getattr(r, "confidence", 0) or 0) >= 0.70
-                for r in prediction.detected_risks
-            )
-        )
         has_high_latency = (
             EvidenceType.HIGH_LATENCY in ev_types
             or (payload and payload.metrics and payload.metrics.latency >= 250.0)
@@ -885,7 +892,7 @@ class CauseEvaluator:
             if not for_items and cpu_val is not None:
                 if is_early_proactive_cpu:
                     for_items = [
-                        f"Mô hình học sâu AI GRU dự báo sớm quá tải CPU (CPU_OVERLOAD >= 91%) kết hợp tải thực đang tăng "
+                        f"Mô hình học sâu AI GRU dự báo sớm quá tải CPU (CPU_OVERLOAD >= 82%) kết hợp tải thực đang tăng "
                         f"(CPU {cpu_val:.1f}%, Latency {lat_val:.1f}ms, {rps_val:.1f} req/s trên {int(overload_rep)} Pod)"
                     ]
                 else:
@@ -1061,7 +1068,12 @@ class CauseEvaluator:
             or getattr(getattr(kubernetes_raw, "deployment", None), "replicas", None)
             or getattr(kubernetes_raw, "desired_replicas", None)
             or getattr(kubernetes_raw, "available_replicas", None)
+            or (len(getattr(kubernetes_raw, "all_pods", None) or []) or None)
         )
+        # Never mark 1-pod or 2-pod services underutilized based on stale metric counters alone
+        metric_rep = getattr(payload.metrics, "replica_count", None) if (payload and payload.metrics) else None
+        if cur_replicas is None:
+            cur_replicas = metric_rep
 
         cpu_val = getattr(payload.metrics, "cpu", None) if (payload and payload.metrics) else None
         ram_val = (getattr(payload.metrics, "ram", None) or getattr(payload.metrics, "memory", None)) if (payload and payload.metrics) else None

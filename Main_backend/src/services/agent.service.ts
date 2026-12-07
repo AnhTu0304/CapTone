@@ -751,6 +751,7 @@ export class AgentService {
       page,
       offset,
       order,
+      skipCount: String(query.skip_count || query.lite || '').toLowerCase() === 'true',
     });
   }
 

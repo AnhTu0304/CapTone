@@ -492,6 +492,7 @@ const TelemetryHubChart = ({
           {ticks.map((val) => {
             const y = getMiniY(val);
             const tickLabel = Number.isInteger(val) ? String(val) : val.toFixed(1);
+            const isTopCeiling = Math.abs(val - maxY) < 1e-6;
             return (
               <g key={`${variantPrefix}-y-${val}`}>
                 <line
@@ -499,15 +500,16 @@ const TelemetryHubChart = ({
                   y1={y}
                   x2={chartPad.left + innerW}
                   y2={y}
-                  stroke="#F1F5F9"
-                  strokeWidth="1"
-                  strokeDasharray="3 3"
+                  stroke={isTopCeiling ? '#475569' : '#F1F5F9'}
+                  strokeWidth={isTopCeiling ? '1.6' : '1'}
+                  strokeDasharray={isTopCeiling ? undefined : '3 3'}
                 />
                 <text
                   x={chartPad.left - 5}
                   y={y + 3}
-                  fill="#94A3B8"
-                  fontSize="8"
+                  fill={isTopCeiling ? '#0F172A' : '#94A3B8'}
+                  fontSize={isTopCeiling ? '8.5' : '8'}
+                  fontWeight={isTopCeiling ? '700' : undefined}
                   fontFamily="var(--font-mono)"
                   textAnchor="end"
                 >

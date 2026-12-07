@@ -228,6 +228,8 @@ export const OverviewPage = () => {
   const [clusterInfo, setClusterInfo] = useState(null);
   const [nodeTelemetry, setNodeTelemetry] = useState(null);
   const [clusterOpenIncidents, setClusterOpenIncidents] = useState(null);
+  const [safetyGuards, setSafetyGuards] = useState(null);
+  const [ruleThresholds, setRuleThresholds] = useState(null);
   const [scaleMode, setScaleMode] = useState('standard');
   const [isKpiCollapsed, setIsKpiCollapsed] = useState(() => {
     try {
@@ -248,6 +250,7 @@ export const OverviewPage = () => {
   const [isLoading, setIsLoading] = useState(false);
   const [isWsConnected, setIsWsConnected] = useState(false);
   const isFetchingRef = useRef(false);
+  const pendingForceRefetchRef = useRef(false);
   const fetchSeqRef = useRef(0);
   const prevClusterParamRef = useRef(clusterParam);
   const isWsConnectedRef = useRef(false);
@@ -372,6 +375,7 @@ export const OverviewPage = () => {
     setOverviewStats(null);
     setClusterInfo(null);
     setNodeTelemetry(null);
+    setSafetyGuards(null);
     nodeMetricsMapRef.current.clear();
     clusterNodeNamesRef.current = [];
     isWsConnectedRef.current = false;
@@ -444,14 +448,17 @@ export const OverviewPage = () => {
   }, [currentServiceTarget]);
 
   // 1. Tải tiến trình song song & cập nhật từng khối NGAY KHI có phản hồi (không bị chặn bởi API chậm nhất)
-  const fetchData = useCallback(async (isSilent = false) => {
+  const fetchData = useCallback(async (isSilent = false, force = false) => {
     if (!isClusterOnline) {
       setIsLoading(false);
       setIsWsConnected(false);
       return;
     }
-    // Chống chồng chéo request khi polling định kỳ
-    if (isSilent && isFetchingRef.current) return;
+    // Chống chồng chéo request khi polling định kỳ; nhưng nếu sự kiện WS quan trọng đến lúc đang tải dở thì đánh dấu tải bù ngay sau đó
+    if (isSilent && isFetchingRef.current) {
+      if (force) pendingForceRefetchRef.current = true;
+      return;
+    }
     isFetchingRef.current = true;
     const seq = ++fetchSeqRef.current;
 
@@ -474,7 +481,7 @@ export const OverviewPage = () => {
           if (!isStale() && Array.isArray(val) && val.length > 0) setRegisteredWorkloads(val);
         }),
 
-        // Ưu tiên 2: Chỉ số Node mới nhất cho toàn CỤM K8s (Tổng hợp đúng từ TẤT CẢ các Node đang chạy, không lấy 1 node ngẫu nhiên để tránh nhảy số liệu!)
+        // Ưu tiên 2: Chỉ số Node mới nhất cho toàn CỤM K8s (skipCount=true bỏ qua COUNT(*) toàn bảng, tránh giật lag DB)
         clusterIdClean && typeof telemetryService.getNodeMetrics === 'function'
           ? Promise.resolve(
               telemetryService.getNodeMetrics({
@@ -482,6 +489,7 @@ export const OverviewPage = () => {
                 clusterId: clusterIdClean,
                 limit: 12,
                 order: 'desc',
+                skipCount: true,
               })
             ).then((val) => {
                 if (isStale() || !val?.items?.length) return;
@@ -672,6 +680,16 @@ export const OverviewPage = () => {
           }
         }),
 
+        typeof selfHealingService.getSafetyGuards === 'function'
+          ? Promise.resolve(
+              selfHealingService.getSafetyGuards({ organization_id: orgIdClean, cluster_id: clusterIdClean })
+            ).then((val) => {
+              if (!isStale() && val) {
+                setSafetyGuards((prev) => (JSON.stringify(prev) === JSON.stringify(val) ? prev : val));
+              }
+            })
+          : Promise.resolve(),
+
         currentServiceTarget
           ? selfHealingService
               .getActions({
@@ -714,8 +732,23 @@ export const OverviewPage = () => {
     } finally {
       isFetchingRef.current = false;
       setIsLoading(false);
+      if (pendingForceRefetchRef.current) {
+        pendingForceRefetchRef.current = false;
+        fetchData(true);
+      }
     }
   }, [isClusterOnline, clusterParam, orgParam, currentServiceTarget, calculateClusterNodeMetrics, applyLatestNodeMetricFallback]);
+
+  useEffect(() => {
+    if (!isClusterOnline || typeof telemetryService.getRuleThresholds !== 'function') return;
+    let cancelled = false;
+    Promise.resolve(telemetryService.getRuleThresholds()).then((th) => {
+      if (!cancelled && th) setRuleThresholds(th);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isClusterOnline, clusterParam]);
 
   useEffect(() => {
     if (!isClusterOnline) return;
@@ -852,7 +885,7 @@ export const OverviewPage = () => {
               const filtered = prev.filter((item) => item.id !== appr.id);
               return [{ ...appr, status: 'PENDING' }, ...filtered.slice(0, 19)];
             });
-            fetchData(true);
+            fetchData(true, true);
           }
 
           // F. Cập nhật hành động tự phục hồi & hậu kiểm tự đóng sự cố
@@ -868,7 +901,7 @@ export const OverviewPage = () => {
               'recovery_verified',
             ].includes(payload.type)
           ) {
-            fetchData(true);
+            fetchData(true, true);
           }
 
           // G. Thông số toàn cụm máy chủ (CPU/RAM/Disk thực tế từ NodeResourceCollector / metrics.k8s.io)
@@ -1230,7 +1263,13 @@ export const OverviewPage = () => {
     const cooldownValues = activePolicies
       .map((p) => Number(p.cooldown_seconds))
       .filter((v) => Number.isFinite(v) && v > 0);
-    const policyCooldownSec = cooldownValues.length > 0 ? Math.min(...cooldownValues) : null;
+    const guardCooldownMin = Number(safetyGuards?.cooldown_period);
+    const policyCooldownSec =
+      Number.isFinite(guardCooldownMin) && guardCooldownMin > 0
+        ? Math.round(guardCooldownMin * 60)
+        : cooldownValues.length > 0
+          ? Math.min(...cooldownValues)
+          : null;
 
     // Lấy hành động thuộc ĐÚNG dịch vụ đang chọn trong vòng 24 giờ qua (không lấy lịch sử xa xưa)
     const ONE_DAY_MS = 24 * 60 * 60 * 1000;
@@ -1671,6 +1710,20 @@ export const OverviewPage = () => {
     const effectiveLatestAutoAction = timelineMatchForAuto
       ? { ...baseLatestAutoAction, ...timelineMatchForAuto }
       : baseLatestAutoAction;
+    const isHitlApprovedActive = actionTimeline.some((a) => {
+      const mode = String(a.execution_mode || '').toUpperCase();
+      const isManual = mode === 'MANUAL' || mode === 'HITL';
+      const isApproved = String(a.approval_status || '').toUpperCase() === 'APPROVED';
+      return (
+        isManual &&
+        isApproved &&
+        (a.isRunning ||
+          a.isVerifying ||
+          (activeOpenIncident?.id &&
+            a.incident_id === activeOpenIncident.id &&
+            (a.isVerifiedRecovered || a.isFailedOrUnrecovered)))
+      );
+    });
 
     // Phân tích bằng chứng thật từ rca_analyses.analysis_result cho 4 tác tử ở Cột 04 (không dùng chữ cứng)
     const rawAnalysisSrc = activeIncidentDetail?.analysis_result || activeOpenIncident?.analysis_result || null;
@@ -1765,9 +1818,12 @@ export const OverviewPage = () => {
         maxConfidencePct: maxPolicyConfidencePct,
         cooldownSec: policyCooldownSec,
       },
+      safetyGuards,
+      ruleThresholds,
       rcaAgentsSummary,
       latestAutoAction: effectiveLatestAutoAction,
       latestHitlApproval,
+      isHitlApprovedActive,
       pendingServiceApprovalsCount: pendingServiceApprovals.length,
       isCircuitBreakerTripped,
       actionTimeline,
@@ -1782,7 +1838,7 @@ export const OverviewPage = () => {
         isServiceScope: true,
       },
     };
-  }, [currentServiceTarget, incidents, incidentDetailsMap, recommendations, policies, healingActions, totalHealingActions, approvals, timesteps.length, t, i18n.language]);
+  }, [currentServiceTarget, incidents, incidentDetailsMap, recommendations, policies, safetyGuards, ruleThresholds, healingActions, totalHealingActions, approvals, timesteps.length, t, i18n.language]);
 
   // ==========================================
   // 8 THẺ KPI HẠ TẦNG & VẬN HÀNH THỜI GIAN THỰC (CHỈ HIỂN THỊ KHI CỤM/AGENT ONLINE — MẤT KẾT NỐI ĐƯA TOÀN BỘ VỀ 0)

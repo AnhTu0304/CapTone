@@ -8,9 +8,11 @@ import { TelemetryBufferService } from '../services/telemetryBuffer.service';
 import { TelemetryPipelineService } from '../services/telemetryPipeline.service';
 import { RecoveryVerificationService, ITelemetrySample } from '../services/recoveryVerification.service';
 import { HealingActionModel } from '../models/healingAction.model';
+import { HealingActionService } from '../services/healingAction.service';
 import {
   WorkloadModel,
   IncidentModel,
+  MetricModel,
   RcaModel,
   RecommendationModel,
   EnvironmentModel,
@@ -507,6 +509,319 @@ describe('Post-action recovery verification window & pre-action sample filtering
       !executedSql.some((q) => q.includes("SET status = 'APPLIED'")),
       'Must not falsely mark recommendation APPLIED when blocked by cooldown'
     );
+  });
+
+  test('evaluatePolicyAndTriggerAutonomousHealing prioritizes cluster_safety_guards cooldown_period * 60 over policy cooldown_seconds', async () => {
+    const queryCalls: Array<{ sql: string; params: any[] }> = [];
+
+    mock.method(WorkloadModel, 'resolveK8sTarget', async (svc: string) => ({
+      targetName: svc,
+      workloadId: null,
+      namespace: 'test-lab',
+      workloadType: 'Deployment',
+    }));
+    mock.method(pool, 'query', async (sql: string, params: any[] = []) => {
+      if (typeof sql === 'string') {
+        queryCalls.push({ sql, params });
+        if (sql.includes('FROM healing_policies p')) {
+          return {
+            rows: [
+              {
+                policy_id: 'pol-scale-guard',
+                organization_id: ORG_ID,
+                policy_name: 'POL-SCALE-OUT-TRAFFIC',
+                execution_mode: 'AUTO',
+                risk_level: 'LOW',
+                confidence_threshold: 0.45,
+                cooldown_seconds: 60,
+                max_retries: 2,
+                requires_approval: false,
+                is_active: true,
+                environment_id: ENV_ID,
+                action_type_id: 'act-type-scale',
+                action_code: 'SCALE_REPLICAS',
+                action_name: 'SCALE_REPLICAS',
+                default_risk_level: 'LOW',
+              },
+            ],
+            rowCount: 1,
+          } as any;
+        }
+        if (sql.includes('FROM cluster_safety_guards')) {
+          return {
+            rows: [
+              {
+                blast_radius_threshold: 45,
+                restart_time_window: 15,
+                max_restarts: 2,
+                approval_timeout: 30,
+                cooldown_period: 3,
+                global_mode: 'AUTONOMOUS',
+              },
+            ],
+            rowCount: 1,
+          } as any;
+        }
+        if (sql.includes('FROM healing_actions h') && sql.includes('agent_completed_at')) {
+          return {
+            rows: [{ id: 'recent-scale-guard', execution_status: 'COMPLETED', completed_at: new Date().toISOString() }],
+            rowCount: 1,
+          } as any;
+        }
+      }
+      return { rows: [], rowCount: 0 } as any;
+    });
+
+    await TelemetryPipelineService.evaluatePolicyAndTriggerAutonomousHealing(
+      {
+        incident_id: 'inc-cd-guard',
+        recommendation_id: 'rec-cd-guard',
+        environment_id: ENV_ID,
+        organization_id: ORG_ID,
+        cluster_id: CLUSTER_ID,
+        root_cause: { cause: 'CPU saturation', confidence: 0.9, severity: 'HIGH' },
+        recommendation: { action: 'SCALE_REPLICAS', reason: 'Scale up', priority: 'HIGH' },
+      } as any,
+      'ecommerce-store-app'
+    );
+
+    const cooldownCall = queryCalls.find((c) => c.sql.includes('FROM healing_actions h') && c.sql.includes('JOIN environments e'));
+    assert.ok(cooldownCall, 'Expected policy cooldown SQL query');
+    assert.strictEqual(cooldownCall!.params[2], '180', 'Expected cooldown_period (3m) * 60 = 180s to override policy cooldown_seconds (60s)');
+  });
+
+  test('seedDefaultPoliciesForOrg seeds all default policies at 60s and creates org-level cluster_safety_guards', async () => {
+    const policyInserts: any[][] = [];
+    const guardInserts: any[][] = [];
+
+    const fakeClient = {
+      query: async (sql: string, params: any[] = []) => {
+        if (sql.includes('FROM healing_action_types')) {
+          return {
+            rows: [
+              { id: 'at-scale', code: 'SCALE_REPLICAS' },
+              { id: 'at-restart', code: 'RESTART_POD' },
+              { id: 'at-replace', code: 'REPLACE_POD' },
+              { id: 'at-block', code: 'BLOCK_IP_TEMP' },
+              { id: 'at-drain', code: 'DRAIN_NODE' },
+              { id: 'at-clean', code: 'CLEANUP_TEMP_FILES' },
+              { id: 'at-roll', code: 'ROLLBACK_DEPLOYMENT' },
+            ],
+          };
+        }
+        if (sql.includes('FROM healing_policies WHERE organization_id')) {
+          return { rows: [] };
+        }
+        if (sql.includes('INSERT INTO healing_policies')) {
+          policyInserts.push(params);
+          return { rows: [{ id: `pol-${policyInserts.length}` }] };
+        }
+        if (sql.includes('FROM cluster_safety_guards WHERE organization_id')) {
+          return { rows: [] };
+        }
+        if (sql.includes('FROM environments WHERE organization_id')) {
+          return { rows: [{ id: ENV_ID }] };
+        }
+        if (sql.includes('INSERT INTO cluster_safety_guards')) {
+          guardInserts.push(params);
+          return { rows: [{ id: 'guard-default-1' }] };
+        }
+        return { rows: [] };
+      },
+    };
+
+    await HealingActionService.seedDefaultPoliciesForOrg(ORG_ID, 'user-1', fakeClient);
+
+    assert.strictEqual(policyInserts.length, 7);
+    const scaleInsert = policyInserts.find((p) => p[2] === 'POL-SCALE-OUT-TRAFFIC');
+    const restartInsert = policyInserts.find((p) => p[2] === 'POL-RESTART-CRASHED-POD');
+    assert.strictEqual(scaleInsert?.[9], 60, 'POL-SCALE-OUT-TRAFFIC default cooldown_seconds should match 60s');
+    assert.strictEqual(restartInsert?.[9], 60, 'POL-RESTART-CRASHED-POD default cooldown_seconds should match 60s');
+    assert.strictEqual(guardInserts.length, 1, 'Expected org-level cluster_safety_guards row to be seeded automatically');
+    assert.deepStrictEqual(guardInserts[0], [ORG_ID, ENV_ID]);
+  });
+
+  test('evaluatePolicyAndTriggerAutonomousHealing blocks action/approval creation when cluster_safety_guards global_mode is AUDIT', async () => {
+    const queryCalls: string[] = [];
+
+    mock.method(WorkloadModel, 'resolveK8sTarget', async (svc: string) => ({
+      targetName: svc,
+      workloadId: null,
+      namespace: 'test-lab',
+      workloadType: 'Deployment',
+    }));
+    mock.method(pool, 'query', async (sql: string) => {
+      if (typeof sql === 'string') {
+        queryCalls.push(sql);
+        if (sql.includes('FROM healing_policies p')) {
+          return {
+            rows: [
+              {
+                policy_id: 'pol-audit-1',
+                organization_id: ORG_ID,
+                policy_name: 'POL-SCALE-OUT-TRAFFIC',
+                execution_mode: 'AUTO',
+                risk_level: 'LOW',
+                confidence_threshold: 0.45,
+                cooldown_seconds: 60,
+                max_retries: 2,
+                requires_approval: false,
+                is_active: true,
+                environment_id: ENV_ID,
+                action_type_id: 'act-type-scale',
+                action_code: 'SCALE_REPLICAS',
+                action_name: 'SCALE_REPLICAS',
+                default_risk_level: 'LOW',
+              },
+            ],
+            rowCount: 1,
+          } as any;
+        }
+        if (sql.includes('FROM cluster_safety_guards')) {
+          return {
+            rows: [
+              {
+                blast_radius_threshold: 45,
+                restart_time_window: 15,
+                max_restarts: 2,
+                approval_timeout: 30,
+                cooldown_period: 1,
+                global_mode: 'AUDIT',
+              },
+            ],
+            rowCount: 1,
+          } as any;
+        }
+      }
+      return { rows: [], rowCount: 0 } as any;
+    });
+
+    await TelemetryPipelineService.evaluatePolicyAndTriggerAutonomousHealing(
+      {
+        incident_id: 'inc-audit-1',
+        recommendation_id: 'rec-audit-1',
+        environment_id: ENV_ID,
+        organization_id: ORG_ID,
+        cluster_id: CLUSTER_ID,
+        root_cause: { cause: 'CPU saturation', confidence: 0.9, severity: 'HIGH' },
+        recommendation: { action: 'SCALE_REPLICAS', reason: 'Scale up', priority: 'HIGH' },
+      } as any,
+      'ecommerce-store-app'
+    );
+
+    assert.ok(!queryCalls.some((q) => q.includes('INSERT INTO healing_actions')), 'AUDIT mode must never insert healing_actions');
+    assert.ok(!queryCalls.some((q) => q.includes('INSERT INTO approvals')), 'AUDIT mode must never insert HITL approvals');
+  });
+
+  test('evaluatePolicyAndTriggerAutonomousHealing routes RESTART_POD to HITL when max_restarts in restart_time_window is reached', async () => {
+    const insertedApprovals: any[][] = [];
+
+    mock.method(WorkloadModel, 'resolveK8sTarget', async (svc: string) => ({
+      targetName: svc,
+      workloadId: null,
+      namespace: 'test-lab',
+      workloadType: 'Deployment',
+    }));
+    mock.method(pool, 'query', async (sql: string, params: any[] = []) => {
+      if (typeof sql === 'string') {
+        if (sql.includes('FROM healing_policies p')) {
+          return {
+            rows: [
+              {
+                policy_id: 'pol-restart-1',
+                organization_id: ORG_ID,
+                policy_name: 'POL-RESTART-CRASHED-POD',
+                execution_mode: 'AUTO',
+                risk_level: 'LOW',
+                confidence_threshold: 0.55,
+                cooldown_seconds: 60,
+                max_retries: 2,
+                requires_approval: false,
+                is_active: true,
+                environment_id: ENV_ID,
+                action_type_id: 'act-type-restart',
+                action_code: 'RESTART_POD',
+                action_name: 'RESTART_POD',
+                default_risk_level: 'LOW',
+              },
+            ],
+            rowCount: 1,
+          } as any;
+        }
+        if (sql.includes('FROM cluster_safety_guards')) {
+          return {
+            rows: [
+              {
+                blast_radius_threshold: 45,
+                restart_time_window: 15,
+                max_restarts: 2,
+                approval_timeout: 30,
+                cooldown_period: 1,
+                global_mode: 'AUTONOMOUS',
+              },
+            ],
+            rowCount: 1,
+          } as any;
+        }
+        if (sql.includes("IN ('RESTART_POD', 'REPLACE_POD', 'RESTART_DEPLOYMENT')")) {
+          return { rows: [{ cnt: 2 }], rowCount: 1 } as any;
+        }
+        if (sql.includes('INSERT INTO healing_actions')) {
+          return { rows: [{ id: 'hitl-max-restart-1' }] } as any;
+        }
+        if (sql.includes('INSERT INTO approvals')) {
+          insertedApprovals.push(params);
+          return { rows: [{ id: 'app-1' }] } as any;
+        }
+      }
+      return { rows: [], rowCount: 0 } as any;
+    });
+
+    await TelemetryPipelineService.evaluatePolicyAndTriggerAutonomousHealing(
+      {
+        incident_id: 'inc-restart-cap',
+        recommendation_id: 'rec-restart-cap',
+        environment_id: ENV_ID,
+        organization_id: ORG_ID,
+        cluster_id: CLUSTER_ID,
+        root_cause: { cause: 'CrashLoopBackOff', confidence: 0.9, severity: 'HIGH' },
+        recommendation: { action: 'RESTART_POD', reason: 'Restart pod', priority: 'HIGH' },
+      } as any,
+      'ecommerce-store-app'
+    );
+
+    assert.strictEqual(insertedApprovals.length, 1, 'Expected HITL approval when max_restarts limit is exceeded');
+    assert.match(String(insertedApprovals[0][1]), /Giới hạn khởi động lại/i);
+  });
+
+  test('MetricModel.queryNodeMetricsPaginated with skipCount skips COUNT(*) and uses limit+1 for has_more', async () => {
+    const executedSql: string[] = [];
+    mock.method(pool, 'query', async (sql: string, params: any[] = []) => {
+      if (typeof sql === 'string') {
+        executedSql.push(sql);
+        if (sql.includes('FROM node_metrics nm')) {
+          const fakeRows = Array.from({ length: 13 }, (_, idx) => ({
+            id: `nm-${idx}`,
+            node_name: 'node-1',
+            cpu_usage_percent: 40,
+          }));
+          return { rows: fakeRows, rowCount: fakeRows.length } as any;
+        }
+      }
+      return { rows: [], rowCount: 0 } as any;
+    });
+
+    const res = await MetricModel.queryNodeMetricsPaginated({
+      clusterId: CLUSTER_ID,
+      limit: 12,
+      page: 1,
+      order: 'desc',
+      skipCount: true,
+    });
+
+    assert.ok(!executedSql.some((q) => q.includes('COUNT(*)')), 'skipCount=true must skip expensive COUNT(*) scan');
+    assert.strictEqual(res.items.length, 12);
+    assert.strictEqual(res.pagination.has_more, true);
   });
 
   test('verifyPendingActionsOnFallback resolves healthy SCALE_REPLICAS in first batch after 12s grace', async () => {
@@ -1034,5 +1349,60 @@ describe('Post-action recovery verification window & pre-action sample filtering
     await new Promise((resolve) => setTimeout(resolve, 40));
 
     assert.deepStrictEqual(order.slice(0, 2), ['pre_rca_verify', 'evaluate_and_diagnose']);
+  });
+
+  test('passesLoadBurstAntiFlapping blocks 3-point (<15s) pure load spikes while allowing 4-point (20s) surges and 3-point hard 5xx faults', () => {
+    const threePointLoadSpike = [
+      { cpu: 78, ram: 35, disk: 12, latency: 74, request_rate: 68, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      { cpu: 82, ram: 35, disk: 12, latency: 620, request_rate: 85, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      { cpu: 84, ram: 35, disk: 12, latency: 41, request_rate: 69, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+    ];
+    assert.strictEqual(
+      TelemetryPipelineService.passesLoadBurstAntiFlapping('testagent4-store-app', threePointLoadSpike),
+      false
+    );
+
+    const fourPointSustainedLoad = [
+      { cpu: 80, ram: 35, disk: 12, latency: 610, request_rate: 88, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      ...threePointLoadSpike,
+    ];
+    assert.strictEqual(
+      TelemetryPipelineService.passesLoadBurstAntiFlapping('testagent4-store-app', fourPointSustainedLoad),
+      true
+    );
+
+    const threePointHardFault = [
+      { cpu: 30, ram: 40, disk: 12, latency: 120, request_rate: 20, http_5xx_rate: 12, pod_restart_count: 0, replica_count: 2 },
+      { cpu: 32, ram: 40, disk: 12, latency: 130, request_rate: 22, http_5xx_rate: 18, pod_restart_count: 0, replica_count: 2 },
+      { cpu: 31, ram: 40, disk: 12, latency: 125, request_rate: 21, http_5xx_rate: 15, pod_restart_count: 0, replica_count: 2 },
+    ];
+    assert.strictEqual(
+      TelemetryPipelineService.passesLoadBurstAntiFlapping('testagent4-store-app', threePointHardFault),
+      true
+    );
+
+    // Exact 60.0 req/s alternating with 75 req/s + CPU > 75% must pass 4-point confirmation cleanly
+    const exact60Oscillating = [
+      { cpu: 78, ram: 12, disk: 40, latency: 3, request_rate: 75, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      { cpu: 79, ram: 12, disk: 40, latency: 3, request_rate: 60, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      { cpu: 82, ram: 12, disk: 40, latency: 3, request_rate: 75, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      { cpu: 88.5, ram: 12, disk: 40, latency: 2.2, request_rate: 60, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+    ];
+    assert.strictEqual(
+      TelemetryPipelineService.passesLoadBurstAntiFlapping('computernat-web', exact60Oscillating),
+      true
+    );
+
+    // 3 of 4 points violating ending on an active violation (even if step 2 dipped briefly to 55 rps) triggers Fast-Trigger
+    const oscillatingThreeOfFour = [
+      { cpu: 78, ram: 12, disk: 40, latency: 3, request_rate: 75, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      { cpu: 76, ram: 12, disk: 40, latency: 3, request_rate: 55, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      { cpu: 80, ram: 12, disk: 40, latency: 3, request_rate: 75, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+      { cpu: 86, ram: 12, disk: 40, latency: 2, request_rate: 75, http_5xx_rate: 0, pod_restart_count: 0, replica_count: 2 },
+    ];
+    assert.strictEqual(
+      TelemetryPipelineService.passesLoadBurstAntiFlapping('computernat-web', oscillatingThreeOfFour),
+      true
+    );
   });
 });

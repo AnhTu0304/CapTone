@@ -24,6 +24,7 @@ export class TelemetryPipelineService {
   private static readonly STATE_TTL_MS = 30 * 60 * 1000;
   private static readonly SLIDING_VERIFY_THROTTLE_MS = 5_000;
   private static readonly FAST_TRIGGER_CONSECUTIVE_POINTS = 3;
+  private static readonly FAST_TRIGGER_LOAD_CONSECUTIVE_POINTS = 4;
   private static readonly FAST_TRIGGER_COOLDOWN_MS = 45_000;
   // Boundary tracking: only take time-buckets STRICTLY AFTER this timestamp
   private static lastEvaluatedBucketTimestamp: Record<string, Date | null> = {};
@@ -292,7 +293,7 @@ export class TelemetryPipelineService {
         if (
           count >= this.FAST_TRIGGER_CONSECUTIVE_POINTS &&
           displayPoints.length >= 12 &&
-          this.hasConsecutiveUrgentAnomalies(normalizedServiceId, freshBatch.points, this.FAST_TRIGGER_CONSECUTIVE_POINTS)
+          this.passesLoadBurstAntiFlapping(normalizedServiceId, freshBatch.points)
         ) {
           const canFastTrigger = await this.canFastTriggerService(
             normalizedServiceId,
@@ -370,6 +371,29 @@ export class TelemetryPipelineService {
     }
   }
 
+  private static evaluatePointRule(serviceId: string, pt: any, prevPt?: any) {
+    const currRestart = Math.max(0, Number(pt?.pod_restart_count ?? 0));
+    const prevRestart = prevPt !== undefined ? Math.max(0, Number(prevPt?.pod_restart_count ?? currRestart)) : currRestart;
+    const stepRestartDelta = currRestart > prevRestart ? currRestart - prevRestart : 0;
+
+    return RuleEngineService.evaluate({
+      service_id: serviceId,
+      metrics: {
+        cpu: Number(pt?.cpu ?? 0),
+        ram: Number(pt?.ram ?? 0),
+        disk: Number(pt?.disk ?? 0),
+        latency: Number(pt?.latency ?? 0),
+        request_rate: Number(pt?.request_rate ?? 0),
+        http_5xx_rate: Number(pt?.http_5xx_rate ?? 0),
+        pod_restart_count: currRestart,
+        replica_count: Number(pt?.replica_count ?? 1),
+      },
+      pod_status: 'Running',
+      k8s_events: [],
+      restart_delta: stepRestartDelta,
+    });
+  }
+
   /**
    * Check whether the trailing N consecutive fresh points all violate reactive Rule Engine thresholds.
    */
@@ -383,33 +407,52 @@ export class TelemetryPipelineService {
     }
     const startIdx = freshPoints.length - consecutiveRequired;
     for (let i = startIdx; i < freshPoints.length; i++) {
-      const pt = freshPoints[i] || {};
-      const currRestart = Math.max(0, Number(pt.pod_restart_count ?? 0));
-      const prevRestart = i > 0 ? Math.max(0, Number(freshPoints[i - 1]?.pod_restart_count ?? currRestart)) : currRestart;
-      const stepRestartDelta = currRestart > prevRestart ? currRestart - prevRestart : 0;
-
-      const evalRes = RuleEngineService.evaluate({
-        service_id: serviceId,
-        metrics: {
-          cpu: Number(pt.cpu ?? 0),
-          ram: Number(pt.ram ?? 0),
-          disk: Number(pt.disk ?? 0),
-          latency: Number(pt.latency ?? 0),
-          request_rate: Number(pt.request_rate ?? 0),
-          http_5xx_rate: Number(pt.http_5xx_rate ?? 0),
-          pod_restart_count: currRestart,
-          replica_count: Number(pt.replica_count ?? 1),
-        },
-        pod_status: 'Running',
-        k8s_events: [],
-        restart_delta: stepRestartDelta,
-      });
-
+      const evalRes = this.evaluatePointRule(
+        serviceId,
+        freshPoints[i] || {},
+        i > 0 ? freshPoints[i - 1] : undefined
+      );
       if (!evalRes.requires_rca || evalRes.anomalies.length === 0) {
         return false;
       }
     }
     return true;
+  }
+
+  /**
+   * Hard faults require 3 consecutive urgent points (15s); pure load/latency surges require at least
+   * 4 points (20s window) with >= 3/4 urgent anomalies ending on an active violation so 1-tick
+   * load oscillation cannot reset the 20s confirmation window while <20s micro-bursts stay blocked.
+   */
+  public static passesLoadBurstAntiFlapping(serviceId: string, freshPoints: any[]): boolean {
+    if (!Array.isArray(freshPoints) || freshPoints.length < this.FAST_TRIGGER_CONSECUTIVE_POINTS) {
+      return false;
+    }
+    const tail = freshPoints.slice(-this.FAST_TRIGGER_LOAD_CONSECUTIVE_POINTS);
+    const evals = tail.map((pt: any, idx: number) =>
+      this.evaluatePointRule(serviceId, pt, idx > 0 ? tail[idx - 1] : undefined)
+    );
+    const hasHardFault = evals.some((evalRes) =>
+      evalRes.anomalies.some((a) =>
+        ['MEMORY_PRESSURE', 'POD_INSTABILITY', 'HTTP_5XX_SPIKE', 'DISK_SATURATION'].includes(a)
+      )
+    );
+
+    if (hasHardFault) {
+      return this.hasConsecutiveUrgentAnomalies(
+        serviceId,
+        freshPoints,
+        this.FAST_TRIGGER_CONSECUTIVE_POINTS
+      );
+    }
+
+    if (freshPoints.length < this.FAST_TRIGGER_LOAD_CONSECUTIVE_POINTS) {
+      return false;
+    }
+
+    const urgentFlags = evals.map((e) => Boolean(e.requires_rca && e.anomalies.length > 0));
+    const urgentCount = urgentFlags.filter(Boolean).length;
+    return urgentFlags[urgentFlags.length - 1] && urgentCount >= this.FAST_TRIGGER_CONSECUTIVE_POINTS;
   }
 
   /**
@@ -1381,8 +1424,38 @@ export class TelemetryPipelineService {
       const isAuto = (policy.execution_mode === 'AUTO' || policy.execution_mode === 'AUTONOMOUS');
       const effectiveRisk = (policy.risk_level || policy.default_risk_level || 'LOW').toUpperCase();
 
+      const rcaClusterId = (rca as any)?.cluster_id && isValidUuid(String((rca as any).cluster_id))
+        ? String((rca as any).cluster_id).trim()
+        : null;
+      const guardOrgId = policy.organization_id || rcaOrgId;
+      let safetyGuardRow: any = null;
+      if (guardOrgId) {
+        try {
+          const guardRes = await pool.query(
+            `SELECT blast_radius_threshold, restart_time_window, max_restarts, approval_timeout, cooldown_period, global_mode
+             FROM cluster_safety_guards
+             WHERE organization_id = $1
+               AND ($2::uuid IS NULL OR cluster_id = $2::uuid OR cluster_id IS NULL)
+             ORDER BY CASE WHEN $2::uuid IS NOT NULL AND cluster_id = $2::uuid THEN 0 ELSE 1 END ASC,
+                      cluster_id NULLS LAST
+             LIMIT 1;`,
+            [guardOrgId, rcaClusterId]
+          );
+          if (guardRes.rows.length > 0) {
+            safetyGuardRow = guardRes.rows[0];
+          }
+        } catch (guardErr: any) {
+          console.warn('[PolicyEngine] Lỗi đọc cluster_safety_guards:', guardErr?.message || guardErr);
+        }
+      }
+
       // Cooldown & Anti-Spam Check strictly scoped to rcaOrgId:
-      const cooldownSec = policy.cooldown_seconds ? Number(policy.cooldown_seconds) : 300;
+      // Prioritizes cluster_safety_guards.cooldown_period * 60 when configured, falling back to policy.cooldown_seconds.
+      const guardCooldownMin = safetyGuardRow?.cooldown_period != null ? Number(safetyGuardRow.cooldown_period) : null;
+      const cooldownSec =
+        guardCooldownMin && Number.isFinite(guardCooldownMin) && guardCooldownMin > 0
+          ? Math.round(guardCooldownMin * 60)
+          : (policy.cooldown_seconds ? Number(policy.cooldown_seconds) : 300);
       const recentActionRes = await pool.query(
         `SELECT h.id, h.execution_status, h.completed_at, h.created_at, h.error_message, h.result
          FROM healing_actions h
@@ -1502,6 +1575,10 @@ export class TelemetryPipelineService {
       // Nếu can thiệp thêm làm tỷ lệ vượt quá blastRadiusThreshold (mặc định 45%), bắt buộc chuyển sang Cổng Phê Duyệt HITL!
       // ----------------------------------------------------
       let isBlastRadiusExceeded = false;
+      let isMaxRestartsExceeded = false;
+      let recentRestartCount = 0;
+      const maxRestartsLimit = Math.max(1, Number(safetyGuardRow?.max_restarts) || Number(policy.max_retries) || 2);
+      let restartWindowMin = Math.max(1, Number(safetyGuardRow?.restart_time_window) || 15);
       let blastRadiusInfo = {
         totalPods: 0,
         alreadyAffected: 0,
@@ -1512,78 +1589,126 @@ export class TelemetryPipelineService {
       let clusterGlobalMode = 'AUTONOMOUS';
       let approvalTimeoutMin = 30;
 
+      const isAdditiveScaleOut =
+        rawAction === 'SCALE_REPLICAS' &&
+        !String(rca?.root_cause?.cause || '').toLowerCase().includes('underutilized');
+      const isRestartTypeAction = ['RESTART_POD', 'REPLACE_POD', 'RESTART_DEPLOYMENT'].includes(rawAction);
+
       try {
         let guardThreshold = 45;
-        let restartWindowMin = 15;
-        if (policy.organization_id) {
-          const guardRes = await pool.query(
-            `SELECT blast_radius_threshold, restart_time_window, max_restarts, approval_timeout, global_mode 
-             FROM cluster_safety_guards 
-             WHERE organization_id = $1 
-             ORDER BY cluster_id NULLS LAST 
-             LIMIT 1;`,
-            [policy.organization_id]
+        if (safetyGuardRow) {
+          guardThreshold = Number(safetyGuardRow.blast_radius_threshold) || 45;
+          restartWindowMin = Math.max(1, Number(safetyGuardRow.restart_time_window) || 15);
+          approvalTimeoutMin = Math.max(5, Number(safetyGuardRow.approval_timeout) || 30);
+          clusterGlobalMode = String(safetyGuardRow.global_mode || 'AUTONOMOUS').toUpperCase();
+        }
+
+        if (isRestartTypeAction) {
+          const restartCountRes = await pool.query(
+            `SELECT COUNT(*)::int AS cnt
+             FROM healing_actions ha
+             JOIN environments e ON e.id = ha.environment_id
+             LEFT JOIN healing_action_types hat ON hat.id = ha.action_type_id
+             WHERE e.organization_id = $1::uuid
+               AND (
+                 LOWER(COALESCE(ha.target_name, '')) = ANY($2)
+                 OR ($3::text IS NOT NULL AND ha.target_id::text = $3::text)
+               )
+               AND COALESCE(UPPER(hat.code), '') IN ('RESTART_POD', 'REPLACE_POD', 'RESTART_DEPLOYMENT')
+               AND ha.created_at >= NOW() - ($4 || ' minutes')::interval
+               AND ha.execution_status::text IN ('RUNNING', 'SUCCEEDED', 'COMPLETED');`,
+            [rcaOrgId, targetAliasesLower, validTargetWorkloadId, restartWindowMin]
           );
-          if (guardRes.rows.length > 0) {
-            guardThreshold = Number(guardRes.rows[0].blast_radius_threshold) || 45;
-            restartWindowMin = Number(guardRes.rows[0].restart_time_window) || 15;
-            approvalTimeoutMin = Math.max(5, Number(guardRes.rows[0].approval_timeout) || 30);
-            clusterGlobalMode = String(guardRes.rows[0].global_mode || 'AUTONOMOUS').toUpperCase();
+          recentRestartCount = Number(restartCountRes.rows[0]?.cnt || 0);
+          if (recentRestartCount >= maxRestartsLimit) {
+            isMaxRestartsExceeded = true;
+            console.warn(`🛡️ [SafetyGuard:MaxRestarts] '${canonicalTargetName}' đã khởi động lại ${recentRestartCount}/${maxRestartsLimit} lần trong ${restartWindowMin} phút. Chuyển sang Cổng Phê Duyệt HITL!`);
           }
         }
 
-        const totalPodsRes = await pool.query(
-          `SELECT COUNT(p.id) AS total_pods 
-           FROM pods p 
-           JOIN namespaces n ON p.namespace_id = n.id 
-           WHERE LOWER(n.name) = LOWER($1) 
-             AND p.deleted_at IS NULL;`,
-          [targetNamespace]
-        );
-        const totalPodsInNs = parseInt(totalPodsRes.rows[0]?.total_pods || '0', 10);
+        if (!isAdditiveScaleOut) {
+          const totalPodsRes = await pool.query(
+            `SELECT COUNT(p.id) AS total_pods 
+             FROM pods p 
+             JOIN namespaces n ON p.namespace_id = n.id 
+             WHERE LOWER(n.name) = LOWER($1) 
+               AND p.deleted_at IS NULL;`,
+            [targetNamespace]
+          );
+          const totalPodsInNs = parseInt(totalPodsRes.rows[0]?.total_pods || '0', 10);
 
-        const recentInterventionsRes = await pool.query(
-          `SELECT COUNT(DISTINCT COALESCE(ha.result->'params'->>'pod_name', ha.target_name)) AS affected_count
-           FROM healing_actions ha
-           WHERE (
-               LOWER(COALESCE(ha.result->>'namespace', '')) = LOWER($1)
-               OR LOWER(COALESCE(ha.result->'params'->>'namespace', '')) = LOWER($1)
-               OR LOWER(COALESCE(ha.target_name, '')) = LOWER($2)
-           )
-           AND ha.created_at >= NOW() - ($3 || ' minutes')::interval
-           AND ha.execution_status::text IN ('RUNNING', 'SUCCEEDED', 'COMPLETED', 'PENDING');`,
-          [targetNamespace, canonicalTargetName, restartWindowMin]
-        );
-        const alreadyAffected = parseInt(recentInterventionsRes.rows[0]?.affected_count || '0', 10);
-        const newAffectedCount = alreadyAffected + 1;
+          const recentInterventionsRes = await pool.query(
+            `SELECT COUNT(DISTINCT LOWER(COALESCE(NULLIF(ha.target_name, ''), ha.result->'params'->>'pod_name'))) AS affected_count
+             FROM healing_actions ha
+             LEFT JOIN healing_action_types hat ON hat.id = ha.action_type_id
+             WHERE (
+                 LOWER(COALESCE(ha.result->>'namespace', '')) = LOWER($1)
+                 OR LOWER(COALESCE(ha.result->'params'->>'namespace', '')) = LOWER($1)
+             )
+             AND LOWER(COALESCE(ha.target_name, '')) <> LOWER($2)
+             AND ha.created_at >= NOW() - ($3 || ' minutes')::interval
+             AND ha.execution_status::text IN ('RUNNING', 'SUCCEEDED', 'COMPLETED', 'PENDING')
+             AND COALESCE(UPPER(hat.code), '') <> 'NO_ACTION';`,
+            [targetNamespace, canonicalTargetName, restartWindowMin]
+          );
+          const alreadyAffected = parseInt(recentInterventionsRes.rows[0]?.affected_count || '0', 10);
+          const newAffectedCount = alreadyAffected + 1;
 
-        if (totalPodsInNs > 0) {
-          const ratio = (newAffectedCount / totalPodsInNs) * 100;
-          blastRadiusInfo = {
-            totalPods: totalPodsInNs,
-            alreadyAffected,
-            newAffectedCount,
-            ratioPercent: Math.round(ratio),
-            threshold: guardThreshold,
-          };
+          if (totalPodsInNs > 0) {
+            const ratio = (newAffectedCount / totalPodsInNs) * 100;
+            blastRadiusInfo = {
+              totalPods: totalPodsInNs,
+              alreadyAffected,
+              newAffectedCount,
+              ratioPercent: Math.round(ratio),
+              threshold: guardThreshold,
+            };
 
-          if (totalPodsInNs >= 2 && ratio > guardThreshold) {
-            isBlastRadiusExceeded = true;
-            console.warn(`🛡️ [SafetyGuard:BlastRadius] VƯỢT NGƯỠNG BÁN KÍNH ẢNH HƯỞNG: ${newAffectedCount}/${totalPodsInNs} Pods (${ratio.toFixed(1)}% > ${guardThreshold}%) trong Namespace '${targetNamespace}'. Bắt buộc chuyển sang Cổng Phê Duyệt HITL!`);
+            if (totalPodsInNs >= 2 && ratio > guardThreshold) {
+              isBlastRadiusExceeded = true;
+              console.warn(`🛡️ [SafetyGuard:BlastRadius] VƯỢT NGƯỠNG BÁN KÍNH ẢNH HƯỞNG: ${newAffectedCount}/${totalPodsInNs} Pods (${ratio.toFixed(1)}% > ${guardThreshold}%) trong Namespace '${targetNamespace}'. Bắt buộc chuyển sang Cổng Phê Duyệt HITL!`);
+            }
           }
         }
       } catch (brErr: any) {
         console.warn('[TelemetryPipelineService] Lỗi tính toán Blast Radius:', brErr?.message || brErr);
       }
 
-      // Case 2: Policy requires HITL confirmation (High/Critical risk in SUPERVISED mode, or AUDIT mode, or HITL switch enabled, or confidence < threshold, or StatefulSet Primary DB, or Mandatory HITL action, or Protected System Target, or Blast Radius Exceeded)
+      // Case 2A: AUDIT & Dry-Run Mode -> Chỉ ghi nhận kiểm toán & cảnh báo, TUYỆT ĐỐI không tạo phiếu can thiệp hay sửa đổi K8s
       const isAuditMode = ['AUDIT', 'AUDIT_ONLY'].includes(clusterGlobalMode);
       const isSupervisedMode = ['SUPERVISED', 'SEMI_AUTONOMOUS'].includes(clusterGlobalMode);
       const isEffectiveHighRisk = effectiveRisk === 'HIGH' || effectiveRisk === 'CRITICAL';
       const requiresSupervisedHitl = isSupervisedMode && isEffectiveHighRisk;
 
-      if (isAuditMode || requiresSupervisedHitl || !isAuto || Boolean(policy.requires_approval) || (confidence < threshold) || isStatefulPrimaryDestructive || isMandatoryHitlAction || isProtectedSystemTarget || isBlastRadiusExceeded) {
-        console.log(`🛡️ [PolicyEngine] Policy '${policy.policy_name}' action '${policy.action_code || recAction}' requires HITL approval (BlastRadiusExceeded: ${isBlastRadiusExceeded}, Protected System: ${isProtectedSystemTarget}, Mandatory HITL: ${isMandatoryHitlAction}, Mode: ${policy.execution_mode}, HITL: ${policy.requires_approval}, Confidence: ${confidence.toFixed(2)}/${threshold.toFixed(2)}). Routing to HITL Approval Gate.`);
+      if (isAuditMode) {
+        console.log(`🔍 [PolicyEngine:AUDIT] Cụm đang ở chế độ Chỉ Cảnh Báo (Audit & Dry-Run). Ghi nhận đề xuất '${policy.action_name}' trên '${canonicalTargetName}' mà không tạo phiếu can thiệp K8s.`);
+        AuditService.record({
+          organization_id: policy.organization_id || rcaOrgId,
+          actor_type: 'SYSTEM',
+          action: 'AUDIT_DRY_RUN_INTERVENTION_BLOCKED',
+          resource_type: 'HEALING_POLICY',
+          resource_id: policy.policy_id,
+          target_type: 'WORKLOAD',
+          target_id: validTargetWorkloadId || undefined,
+          description: `[Audit & Dry-Run] AI đề xuất ${policy.action_name} (${policy.action_code}) cho ${canonicalTargetName} (${targetNamespace}) với độ tin cậy ${(confidence * 100).toFixed(0)}%, đã ghi nhận và bỏ qua can thiệp cụm Kubernetes.`,
+          status: 'SUCCESS',
+          metadata: {
+            service_id: serviceId,
+            target_name: canonicalTargetName,
+            namespace: targetNamespace,
+            policy_name: policy.policy_name,
+            action_code: policy.action_code,
+            confidence,
+            incident_id: rca.incident_id,
+            recommendation_id: rca.recommendation_id,
+          },
+        }).catch(() => {});
+        return;
+      }
+
+      // Case 2B: Policy requires HITL confirmation (High/Critical risk in SUPERVISED mode, HITL switch enabled, confidence < threshold, StatefulSet Primary DB, Mandatory HITL action, Protected System Target, MaxRestarts Exceeded, or Blast Radius Exceeded)
+      if (requiresSupervisedHitl || !isAuto || Boolean(policy.requires_approval) || (confidence < threshold) || isStatefulPrimaryDestructive || isMandatoryHitlAction || isProtectedSystemTarget || isMaxRestartsExceeded || isBlastRadiusExceeded) {
+        console.log(`🛡️ [PolicyEngine] Policy '${policy.policy_name}' action '${policy.action_code || recAction}' requires HITL approval (MaxRestartsExceeded: ${isMaxRestartsExceeded}, BlastRadiusExceeded: ${isBlastRadiusExceeded}, Protected System: ${isProtectedSystemTarget}, Mandatory HITL: ${isMandatoryHitlAction}, Mode: ${policy.execution_mode}, HITL: ${policy.requires_approval}, Confidence: ${confidence.toFixed(2)}/${threshold.toFixed(2)}). Routing to HITL Approval Gate.`);
         recordRemediationAction(policy.action_code || 'RESTART_POD', 'hitl_pending');
 
         const hitlActInsert = await pool.query(
@@ -1626,6 +1751,8 @@ export class TelemetryPipelineService {
         if (pendingActionId) {
           const hitlReason = isProtectedSystemTarget
             ? `Dịch vụ ${canonicalTargetName} thuộc hạ tầng hệ thống Kubernetes (${targetNamespace}). Để đảm bảo an toàn tuyệt đối, hành động ${policy.action_name} (${policy.action_code}) BẮT BUỘC phải qua Cổng Phê Duyệt (HITL) có kỹ sư kiểm tra thủ công, nghiêm cấm AI tự động can thiệp.`
+            : isMaxRestartsExceeded
+            ? `Giới hạn khởi động lại (Max Restarts) vượt ngưỡng an toàn: Dịch vụ ${canonicalTargetName} đã khởi động/thay thế ${recentRestartCount}/${maxRestartsLimit} lần trong ${restartWindowMin} phút. Chuyển sang Cổng Phê Duyệt (HITL) để ngăn vòng lặp CrashLoopBackOff.`
             : isBlastRadiusExceeded
             ? `Bán kính ảnh hưởng (Blast Radius) vượt ngưỡng an toàn: Can thiệp thêm sẽ làm ảnh hưởng ${blastRadiusInfo.newAffectedCount}/${blastRadiusInfo.totalPods} Pods (${blastRadiusInfo.ratioPercent}% > ${blastRadiusInfo.threshold}%) trong Namespace '${targetNamespace}'. Rào chắn an toàn đã tự động chuyển sang Cổng Phê Duyệt (HITL) có kỹ sư thẩm định, ngăn ngừa nguy cơ sập toàn bộ dịch vụ (downtime).`
             : isMandatoryHitlAction

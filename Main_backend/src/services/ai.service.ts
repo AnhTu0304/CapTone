@@ -332,6 +332,36 @@ export class AiService {
   /**
    * Predict risk using GRU model and record inputs & predictions in database
    */
+  private static sanitizeMetricPoint(pt: {
+    cpu?: number;
+    ram?: number;
+    disk?: number;
+    request_rate?: number;
+    latency?: number;
+    http_5xx_rate?: number;
+    pod_restart_count?: number | null;
+    replica_count?: number | null;
+  }) {
+    const clampPct = (val: unknown): number => {
+      const n = Number(val ?? 0);
+      return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 0;
+    };
+    const clampNonNeg = (val: unknown, fallback = 0): number => {
+      const n = Number(val ?? fallback);
+      return Number.isFinite(n) ? Math.max(0, n) : fallback;
+    };
+    return {
+      cpu: clampPct(pt.cpu),
+      ram: clampPct(pt.ram),
+      disk: clampPct(pt.disk),
+      request_rate: clampNonNeg(pt.request_rate, 0),
+      latency: clampNonNeg(pt.latency, 0),
+      http_5xx_rate: clampPct(pt.http_5xx_rate),
+      pod_restart_count: Math.max(0, Math.round(clampNonNeg(pt.pod_restart_count, 0))),
+      replica_count: Math.max(1, Math.round(clampNonNeg(pt.replica_count, 1))),
+    };
+  }
+
   public static async predictRisk(input: PredictRequestInput): Promise<PredictionResult> {
     const targetUrl = `${config.aiBackendUrl}/api/v1/predict`;
 
@@ -344,16 +374,7 @@ export class AiService {
         try {
           const predictBody = JSON.stringify({
             service_id: input.service_id,
-            sequence: input.sequence.map((pt) => ({
-              cpu: Math.min(100, Math.max(0, Number(pt.cpu || 0))),
-              ram: Math.min(100, Math.max(0, Number(pt.ram || 0))),
-              disk: Math.min(100, Math.max(0, Number(pt.disk || 0))),
-              request_rate: Math.max(0, Number(pt.request_rate || 0)),
-              latency: Math.max(0, Number(pt.latency || 0)),
-              http_5xx_rate: Math.min(100, Math.max(0, Number(pt.http_5xx_rate || 0))),
-              pod_restart_count: Math.max(0, Number(pt.pod_restart_count || 0)),
-              replica_count: Math.max(1, Number(pt.replica_count || 1)),
-            })),
+            sequence: input.sequence.map((pt) => AiService.sanitizeMetricPoint(pt)),
           });
           const headers = injectTraceContext({
             'Content-Type': 'application/json',
@@ -1063,16 +1084,7 @@ export class AiService {
     const rcaPayload: Record<string, any> = {
       service_id: input.service_id,
       pod_id: input.pod_id,
-      metrics: {
-        cpu: Number(input.metrics.cpu),
-        ram: Number(input.metrics.ram),
-        disk: Number(input.metrics.disk),
-        latency: Number(input.metrics.latency),
-        request_rate: Number(input.metrics.request_rate),
-        http_5xx_rate: Number(input.metrics.http_5xx_rate),
-        pod_restart_count: Number(input.metrics.pod_restart_count),
-        replica_count: Number(input.metrics.replica_count),
-      },
+      metrics: AiService.sanitizeMetricPoint(input.metrics),
       logs: input.logs,
       kubernetes_events: input.kubernetes_events,
     };
@@ -1089,7 +1101,9 @@ export class AiService {
     if (input.workload_id) rcaPayload.workload_id = input.workload_id;
     if (input.workload_type) rcaPayload.workload_type = input.workload_type;
     if (input.suspected_pod_name) rcaPayload.suspected_pod_name = input.suspected_pod_name;
-    if (input.metric_sequence) rcaPayload.metric_sequence = input.metric_sequence;
+    if (input.metric_sequence) {
+      rcaPayload.metric_sequence = input.metric_sequence.map((pt) => AiService.sanitizeMetricPoint(pt));
+    }
     if (actionHistory) rcaPayload.action_history = actionHistory;
 
     if ((input as any).kubernetes) {
