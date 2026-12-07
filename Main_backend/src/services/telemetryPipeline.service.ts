@@ -504,6 +504,16 @@ export class TelemetryPipelineService {
   }
 
   /**
+   * Returns true when RCA ran solely for proactive capacity scale-down on an otherwise healthy workload.
+   */
+  private static isSurplusScaleDownEvaluation(result: any): boolean {
+    if ((result?.rule_evaluation?.anomalies?.length ?? 0) > 0) return false;
+    const triggerReason = String(result?.rca_trigger_reason || '').toLowerCase();
+    const causeText = String(result?.rca_diagnosis?.root_cause?.cause || '').toLowerCase();
+    return triggerReason.includes('surplus replicas') || causeText.includes('underutilized');
+  }
+
+  /**
    * Shared non-blocking GRU + RCA + Policy/Verification dispatcher guarded by isEvaluatingAiByService.
    */
   private static launchAsyncAiEvaluation(params: {
@@ -567,8 +577,10 @@ export class TelemetryPipelineService {
           },
         });
 
-        // Nếu phát hiện nguy cơ cao -> Kích hoạt RCA & đề xuất khắc phục
-        if (result.rca_triggered || (result.rule_evaluation?.anomalies?.length ?? 0) > 0) {
+        const isSurplusScaleDownOnly = TelemetryPipelineService.isSurplusScaleDownEvaluation(result);
+
+        // Nếu phát hiện nguy cơ lỗi thực sự -> Xóa chuỗi đếm chu kỳ sạch trước đó
+        if ((result.rule_evaluation?.anomalies?.length ?? 0) > 0 || (result.rca_triggered && !isSurplusScaleDownOnly)) {
           delete TelemetryPipelineService.sustainedCleanBatchesByService[lockKey];
         }
         if (result.rca_triggered && result.rca_diagnosis) {
@@ -623,14 +635,17 @@ export class TelemetryPipelineService {
             },
             serviceId
           );
-        } else if (!result.rca_triggered && (result.rule_evaluation?.anomalies?.length ?? 0) === 0) {
+        }
+
+        if (isSurplusScaleDownOnly || (!result.rca_triggered && (result.rule_evaluation?.anomalies?.length ?? 0) === 0)) {
+          // Even when proactive scale-down RCA ran on an idle service, the batch is healthy so still advance auto-resolve.
           await TelemetryPipelineService.autoResolveIfRecovered(
             serviceId,
             clusterId,
             batchPointsSnapshot,
             organizationId
           );
-        } else {
+        } else if (!result.rca_triggered || !result.rca_diagnosis) {
           // Fallback: if RCA was triggered but AI Backend returned null/failed, or non-RCA anomalies remained,
           // still verify pending completed actions without auto-closing incidents prematurely.
           await TelemetryPipelineService.verifyPendingActionsOnFallback(
@@ -828,10 +843,37 @@ export class TelemetryPipelineService {
       });
 
       if (resolveIncidentOnPass && rowHealthy && succRow.incident_id) {
-        await pool.query(
-          `UPDATE healing_actions SET execution_status = 'CANCELLED' WHERE incident_id = $1 AND execution_status = 'PENDING';`,
+        const cancelledRes = await pool.query(
+          `UPDATE healing_actions
+           SET execution_status = 'CANCELLED',
+               approval_status = CASE WHEN approval_status = 'PENDING' THEN 'REJECTED'::approval_status ELSE approval_status END,
+               completed_at = COALESCE(completed_at, NOW()),
+               error_message = COALESCE(error_message, 'Sự cố đã tự phục hồi (RESOLVED), hủy bỏ hành động đang chờ')
+           WHERE incident_id = $1 AND execution_status = 'PENDING'
+           RETURNING id;`,
           [succRow.incident_id]
-        ).catch(() => {});
+        ).catch(() => ({ rows: [] }));
+        if (cancelledRes.rows.length > 0) {
+          const cancelledIds = cancelledRes.rows.map((r: any) => r.id);
+          await pool.query(
+            `UPDATE approvals
+             SET status = 'REJECTED',
+                 decided_at = COALESCE(decided_at, NOW()),
+                 reason = COALESCE(NULLIF(reason, ''), 'Sự cố đã tự phục hồi (RESOLVED), tự động đóng yêu cầu phê duyệt HITL')
+             WHERE healing_action_id = ANY($1::uuid[]) AND status = 'PENDING';`,
+            [cancelledIds]
+          ).catch(() => {});
+          broadcastTelemetryToUi({
+            type: 'approval_status_changed',
+            data: {
+              organization_id: scopedOrgId,
+              cluster_id: clusterId || null,
+              incident_id: succRow.incident_id,
+              action_ids: cancelledIds,
+              status: 'REJECTED',
+            },
+          });
+        }
         await pool.query(
           `UPDATE incidents SET status = 'RESOLVED', resolved_at = COALESCE(resolved_at, NOW()), updated_at = NOW()
            WHERE id = $1 AND status IN ('OPEN', 'INVESTIGATING');`,
@@ -1176,11 +1218,12 @@ export class TelemetryPipelineService {
       });
       const updRes = await pool.query(baseResolveQ.sql, baseResolveQ.values);
 
-      let resolvedRows = updRes.rows;
-      let resolvedCount = updRes.rowCount || 0;
+      let resolvedRows: any[] = [...(updRes.rows || [])];
+      let resolvedCount = resolvedRows.length;
 
       // Track sustained post-failure full 12-point clean batches so recovered incidents don't stay locked
       // for the full 15-minute cooldown once >= 3 consecutive clean batches (~3m) pass strictly after failure.
+      // Keep advancing the streak even if baseResolveQ closed a separate unlocked incident in the same batch.
       const seq = Array.isArray(providedSequence) ? providedSequence : [];
       const streakKey = this.buildLockKey(serviceId, scopedOrgId, clusterId || 'default');
       const seqTsCheck = RecoveryVerificationService.validateTimestampSequence(seq);
@@ -1196,7 +1239,7 @@ export class TelemetryPipelineService {
 
       if (!seqEval.healthy) {
         delete this.sustainedCleanBatchesByService[streakKey];
-      } else if (resolvedCount === 0 && seqTsCheck.valid && seqTsCheck.firstSampleAt && seqTsCheck.lastSampleAt) {
+      } else if (seqTsCheck.valid && seqTsCheck.firstSampleAt && seqTsCheck.lastSampleAt) {
         const firstMs = seqTsCheck.firstSampleAt.getTime();
         const lastMs = seqTsCheck.lastSampleAt.getTime();
         const prevStreak = this.sustainedCleanBatchesByService[streakKey];
@@ -1223,13 +1266,17 @@ export class TelemetryPipelineService {
           });
           const sustainedUpdRes = await pool.query(sustainedQ.sql, sustainedQ.values);
           if ((sustainedUpdRes.rowCount || 0) > 0) {
-            resolvedRows = sustainedUpdRes.rows;
-            resolvedCount = sustainedUpdRes.rowCount || 0;
-            delete this.sustainedCleanBatchesByService[streakKey];
+            const seenIds = new Set(resolvedRows.map((r: any) => r.id));
+            for (const row of sustainedUpdRes.rows || []) {
+              if (!seenIds.has(row.id)) {
+                resolvedRows.push(row);
+                seenIds.add(row.id);
+              }
+            }
+            resolvedCount = resolvedRows.length;
           }
+          delete this.sustainedCleanBatchesByService[streakKey];
         }
-      } else if (resolvedCount > 0) {
-        delete this.sustainedCleanBatchesByService[streakKey];
       }
 
       if (resolvedCount > 0) {

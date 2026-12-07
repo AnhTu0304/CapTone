@@ -1488,8 +1488,14 @@ export class HealingActionModel {
     }
 
     if (filters.status && filters.status.toUpperCase() !== 'ALL') {
+      const normalizedApprovalStatus = filters.status.toUpperCase();
       conditions.push(`ap.status = $${idx++}::approval_status`);
-      values.push(filters.status.toUpperCase());
+      values.push(normalizedApprovalStatus);
+      if (normalizedApprovalStatus === 'PENDING') {
+        conditions.push(`h.execution_status = 'PENDING'`);
+        conditions.push(`h.approval_status = 'PENDING'`);
+        conditions.push(`COALESCE(i.status::text, 'OPEN') NOT IN ('RESOLVED', 'CLOSED')`);
+      }
     }
 
     if (filters.search && filters.search.trim()) {

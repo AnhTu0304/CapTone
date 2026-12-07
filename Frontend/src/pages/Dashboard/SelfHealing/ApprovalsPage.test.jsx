@@ -46,6 +46,12 @@ jest.mock('../../../services/selfHealingService', () => ({
   },
 }));
 
+jest.mock('../../../services/podService', () => ({
+  podService: {
+    getPodsByCluster: jest.fn().mockResolvedValue([]),
+  },
+}));
+
 jest.mock('../../../services/telemetryService', () => ({
   __esModule: true,
   default: {
@@ -98,5 +104,67 @@ describe('ApprovalsPage Cluster Filter', () => {
         })
       );
     });
+  });
+
+  it('displays Replace Pod badge even when ai_reasoning mentions RESTART_POD escalation', async () => {
+    selfHealingService.getApprovals.mockResolvedValue({
+      items: [
+        {
+          id: '011a5c64-149d-49b0-a979-11bfa5f26619',
+          healing_action_id: 'ca8196c9-2859-46e8-b376-8e6300b65031',
+          target_name: 'testagent4-store-app',
+          action_code: 'REPLACE_POD',
+          policy_name: 'POL-REPLACE-UNSTABLE-POD',
+          incident_title: 'Container memory exhausted on testagent4-store-app',
+          ai_reasoning: 'Hành động RESTART_POD ở Cấp 1 có kết quả hậu kiểm là FAILED; leo thang lên Cấp 2: REPLACE_POD (tạo container mới tinh)',
+          confidence_score: 0.3,
+          risk_level: 'LOW',
+          requested_at: new Date().toISOString(),
+        },
+      ],
+      total: 1,
+    });
+
+    render(<ApprovalsPage />);
+
+    expect(await screen.findByText('Thay thế Pod (Replace Pod)')).toBeInTheDocument();
+    expect(screen.queryByText('Khởi động lại Pod (Restart Pod)')).not.toBeInTheDocument();
+  });
+
+  it('reverts optimistic approved status and shows warning/error when approveAction fails', async () => {
+    selfHealingService.getApprovals.mockResolvedValue({
+      items: [
+        {
+          id: 'ap-err-1',
+          healing_action_id: 'ha-err-1',
+          target_name: 'testagent4-store-app',
+          action_code: 'REPLACE_POD',
+          policy_name: 'POL-REPLACE-UNSTABLE-POD',
+          incident_title: 'Container memory exhausted on testagent4-store-app',
+          ai_reasoning: 'Leo thang REPLACE_POD',
+          confidence_score: 0.75,
+          risk_level: 'HIGH',
+          requested_at: new Date().toISOString(),
+        },
+      ],
+      total: 1,
+    });
+    selfHealingService.approveAction.mockRejectedValue(
+      new Error('Hành động đã ở trạng thái (PENDING/CANCELLED), không thể phê duyệt lại')
+    );
+
+    render(<ApprovalsPage />);
+
+    const approveBtn = await screen.findByRole('button', { name: /Phê Duyệt Ngay/i });
+    fireEvent.click(approveBtn);
+
+    await waitFor(() => {
+      expect(mockToast.warning).toHaveBeenCalledWith(
+        'Hành động đã ở trạng thái (PENDING/CANCELLED), không thể phê duyệt lại',
+        'HITL Phê Duyệt'
+      );
+    });
+    expect(mockToast.success).not.toHaveBeenCalled();
+    expect(screen.queryByText(/ĐÃ PHÊ DUYỆT & ĐANG THỰC THI/i)).not.toBeInTheDocument();
   });
 });

@@ -2,8 +2,10 @@ import { test, describe, after, mock } from 'node:test';
 import assert from 'node:assert';
 import { RuleEngineService } from '../services/ruleEngine.service';
 import { IncidentModel } from '../models/incident.model';
+import { HealingActionModel } from '../models/healingAction.model';
 import { WorkloadModel } from '../models/workload.model';
 import { pool } from '../config/database';
+import { closeRedis } from '../config/redis';
 
 const baseMetrics = {
   cpu: 15,
@@ -17,8 +19,9 @@ const baseMetrics = {
 };
 
 describe('Incident Deduplication, Rule 5 Delta Restarts & K8s Target Resolution', () => {
-  after(() => {
+  after(async () => {
     mock.restoreAll();
+    await closeRedis();
   });
 
   test('Rule 5 ignores historical cumulative restarts when restart_delta is 0 and pod is healthy', () => {
@@ -251,5 +254,65 @@ describe('Incident Deduplication, Rule 5 Delta Restarts & K8s Target Resolution'
     });
     assert.strictEqual(r1Severe.is_anomalous, true);
     assert.ok(r1Severe.anomalies.includes('CPU_LATENCY_SATURATION'));
+  });
+
+  test('IncidentModel.findOpenIncident isolates SCALE_DOWN_CANDIDATE from error incidents', async () => {
+    const calls: Array<{ sql: string; params: any[] }> = [];
+    const mockClient: any = {
+      query: async (sql: string, params: any[]) => {
+        calls.push({ sql, params });
+        return { rows: [] };
+      },
+    };
+
+    await IncidentModel.findOpenIncident(
+      mockClient,
+      'env-1',
+      'wl-1',
+      'SCALE_DOWN_CANDIDATE',
+      1440,
+      'testagent4-store-app',
+      'cluster-1'
+    );
+
+    assert.strictEqual(calls.length, 1);
+    assert.ok(calls[0].sql.includes("<> 'SCALE_DOWN_CANDIDATE'"));
+    assert.ok(!calls[0].sql.includes('$3::text = $3::text'));
+    assert.strictEqual(calls[0].params[4], 'testagent4-store-app');
+    assert.strictEqual(calls[0].params[5], 'cluster-1');
+  });
+
+  test('HealingActionModel.findApprovals filters out cancelled/resolved actions when status=PENDING', async (t) => {
+    const queries: Array<{ sql: string; params: any[] }> = [];
+    t.mock.method(pool, 'query', async (sql: string, params: any[]) => {
+      queries.push({ sql, params });
+      if (sql.toLowerCase().includes('select count')) {
+        return { rows: [{ count: '0' }] };
+      }
+      return { rows: [] };
+    });
+
+    await HealingActionModel.findApprovals({
+      status: 'PENDING',
+      organization_id: 'org-1',
+      limit: 5,
+      offset: 0,
+    });
+
+    assert.strictEqual(queries.length, 2);
+    for (const q of queries) {
+      assert.ok(q.sql.includes("h.execution_status = 'PENDING'"));
+      assert.ok(q.sql.includes("h.approval_status = 'PENDING'"));
+      assert.ok(q.sql.includes("NOT IN ('RESOLVED', 'CLOSED')"));
+    }
+
+    await HealingActionModel.findApprovals({
+      status: 'ALL',
+      organization_id: 'org-1',
+      limit: 5,
+      offset: 0,
+    });
+    assert.strictEqual(queries.length, 4);
+    assert.ok(!queries[2].sql.includes("h.execution_status = 'PENDING'"));
   });
 });

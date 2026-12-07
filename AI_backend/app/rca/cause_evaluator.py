@@ -196,9 +196,34 @@ class CauseEvaluator:
         else:
             has_recent_db_restart = db_restart_count > 0
 
+        cur_ram_pct = (
+            float(payload.metrics.ram or 0.0)
+            if (payload and payload.metrics and payload.metrics.ram is not None)
+            else 0.0
+        )
+        has_db_oom_risk = bool(
+            prediction
+            and any(
+                r.risk_type == "OOM" and r.confidence >= 0.45
+                for r in (prediction.detected_risks or [])
+            )
+        )
+        # Recognize benign DB cache allocation at >=85% (Rule 3 parity) or >=80% with OOM alert / sustained >=83% tail.
+        has_db_cache_ram = (
+            has_high_ram
+            or cur_ram_pct >= 85.0
+            or (
+                cur_ram_pct >= 80.0
+                and (
+                    has_db_oom_risk
+                    or any((getattr(pt, "ram", 0) or 0) >= 83.0 for pt in seq_points[-4:])
+                )
+            )
+        )
+
         if (
             is_database_service
-            and has_high_ram
+            and has_db_cache_ram
             and not has_oom_log
             and not has_node_mem_press
             and not has_recent_db_restart

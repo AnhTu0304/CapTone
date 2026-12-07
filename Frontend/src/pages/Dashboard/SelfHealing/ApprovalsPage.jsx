@@ -36,10 +36,47 @@ import {
   Info,
 } from 'lucide-react';
 
+const APPROVAL_ACTION_RULES = [
+  { test: (s) => s.includes('DRAIN'), key: 'drain', category: 'NODE' },
+  { test: (s) => s.includes('CORDON'), key: 'cordon', category: 'NODE' },
+  { test: (s) => s.includes('ROLLBACK'), key: 'rollback', category: 'DEPLOYMENT' },
+  { test: (s) => s.includes('SCALE'), key: 'scale', category: 'WORKLOAD' },
+  { test: (s) => s.includes('RESTART_DEPLOYMENT') || (s.includes('RESTART') && s.includes('DEPLOYMENT')), key: 'restartDeployment', category: 'DEPLOYMENT' },
+  { test: (s) => s.includes('REPLACE'), key: 'replacePod', category: 'POD' },
+  { test: (s) => s.includes('RESTART'), key: 'restartPod', category: 'POD' },
+  { test: (s) => s.includes('ADJUST') || s.includes('LIMIT'), key: 'adjustLimits', category: 'WORKLOAD' },
+  { test: (s) => s.includes('CLEANUP') || s.includes('TEMP'), key: 'cleanup', category: 'STORAGE' },
+  { test: (s) => s.includes('BLOCK'), key: 'blockIp', category: 'SECURITY' },
+  { test: (s) => s.includes('NO_ACTION'), key: 'noAction', category: 'POD' },
+];
+
+/**
+ * Resolves UI action badge from canonical action code and policy name only,
+ * preventing escalation prose in ai_reasoning from shadowing the target action.
+ */
+function resolveApprovalActionMeta(rawActionCode, policyName, fallbackActionName, t) {
+  const codeText = String(rawActionCode || '').toUpperCase().trim();
+  const policyText = String(policyName || '').toUpperCase().trim();
+  const matched =
+    APPROVAL_ACTION_RULES.find((rule) => rule.test(codeText)) ||
+    APPROVAL_ACTION_RULES.find((rule) => rule.test(policyText));
+
+  if (matched) {
+    return {
+      actionFriendlyName: t(`approvals.actions.${matched.key}`),
+      actionCategory: matched.category,
+    };
+  }
+  return {
+    actionFriendlyName: fallbackActionName || t('approvals.actions.default'),
+    actionCategory: 'POD',
+  };
+}
+
 export const ApprovalsPage = () => {
   const { t, i18n: i18nInstance } = useTranslation('dashHealing');
   const { currentOrg, currentEnv, setCurrentEnv, envList, isRefreshing, triggerRefresh, refreshPendingApprovals } = useDashboard();
-  const { success: toastSuccess, warning: toastWarning } = useToast();
+  const { success: toastSuccess, warning: toastWarning, error: toastError } = useToast();
   const getQueryTarget = () => {
     try {
       return new URLSearchParams(window.location.search).get('target') || '';
@@ -105,47 +142,12 @@ export const ApprovalsPage = () => {
     const targetName = String(rawTarget).replace(/^[A-Za-z0-9_-]+\//i, '').trim();
 
     const rawActionCode = item.action_code || item.action_type_code || item.action_name || item.action_type_name || '';
-    const searchCode = (String(rawActionCode) + ' ' + String(item.policy_name || '') + ' ' + String(item.ai_reasoning || '')).toUpperCase();
-    
-    let actionFriendlyName = t('approvals.actions.default');
-    let actionCategory = 'POD';
-
-    if (searchCode.includes('DRAIN')) {
-      actionFriendlyName = t('approvals.actions.drain');
-      actionCategory = 'NODE';
-    } else if (searchCode.includes('CORDON')) {
-      actionFriendlyName = t('approvals.actions.cordon');
-      actionCategory = 'NODE';
-    } else if (searchCode.includes('ROLLBACK')) {
-      actionFriendlyName = t('approvals.actions.rollback');
-      actionCategory = 'DEPLOYMENT';
-    } else if (searchCode.includes('SCALE')) {
-      actionFriendlyName = t('approvals.actions.scale');
-      actionCategory = 'WORKLOAD';
-    } else if (searchCode.includes('RESTART_DEPLOYMENT') || (searchCode.includes('RESTART') && searchCode.includes('DEPLOYMENT'))) {
-      actionFriendlyName = t('approvals.actions.restartDeployment');
-      actionCategory = 'DEPLOYMENT';
-    } else if (searchCode.includes('RESTART')) {
-      actionFriendlyName = t('approvals.actions.restartPod');
-      actionCategory = 'POD';
-    } else if (searchCode.includes('REPLACE')) {
-      actionFriendlyName = t('approvals.actions.replacePod');
-      actionCategory = 'POD';
-    } else if (searchCode.includes('ADJUST') || searchCode.includes('LIMIT')) {
-      actionFriendlyName = t('approvals.actions.adjustLimits');
-      actionCategory = 'WORKLOAD';
-    } else if (searchCode.includes('CLEANUP') || searchCode.includes('TEMP')) {
-      actionFriendlyName = t('approvals.actions.cleanup');
-      actionCategory = 'STORAGE';
-    } else if (searchCode.includes('BLOCK')) {
-      actionFriendlyName = t('approvals.actions.blockIp');
-      actionCategory = 'SECURITY';
-    } else if (searchCode.includes('NO_ACTION')) {
-      actionFriendlyName = t('approvals.actions.noAction');
-      actionCategory = 'POD';
-    } else if (item.action_name) {
-      actionFriendlyName = item.action_name;
-    }
+    const { actionFriendlyName, actionCategory } = resolveApprovalActionMeta(
+      rawActionCode,
+      item.policy_name,
+      item.action_name,
+      t
+    );
 
     const rootCause = item.root_cause_type || (item.incident_title ? item.incident_title.replace(/^\[.*?\]\s*/, '') : t('approvals.mapped.unknownRootCause'));
     const confidence = item.confidence_score !== null && item.confidence_score !== undefined
@@ -412,7 +414,10 @@ export const ApprovalsPage = () => {
       }, 500);
     } catch (err) {
       console.warn('Lỗi gửi phê duyệt tới DB:', err.message);
-      toastSuccess(t('approvals.toast.approveFallback'), t('approvals.toast.approveTitle'));
+      setApprovedIds((prev) => prev.filter((itemId) => itemId !== id));
+      const notifyErr = toastError || toastWarning;
+      notifyErr(err?.message || t('approvals.toast.approveFallback'), t('approvals.toast.approveTitle'));
+      fetchApprovals(currentPage);
     }
   };
 
@@ -448,7 +453,10 @@ export const ApprovalsPage = () => {
       }, 500);
     } catch (err) {
       console.warn('Lỗi gửi từ chối tới DB:', err.message);
-      toastWarning(t('approvals.toast.rejectFallback'), t('approvals.toast.rejectTitle'));
+      setRejectedIds((prev) => prev.filter((itemId) => itemId !== id));
+      const notifyErr = toastError || toastWarning;
+      notifyErr(err?.message || t('approvals.toast.rejectFallback'), t('approvals.toast.rejectTitle'));
+      fetchApprovals(currentPage);
     }
   };
 

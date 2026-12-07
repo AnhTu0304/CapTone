@@ -91,9 +91,16 @@ export class IncidentModel {
     let idx = 5;
 
     if (targetName && targetName.trim().length > 0) {
-      // Khi đã có tên target cụ thể (service/pod), tìm sự cố đang mở của chính service/pod đó
-      // Ghi chú: Phải tham chiếu $3::text để Postgres xác định rõ kiểu dữ liệu tham số khi dùng PREPARE/wire protocol
-      conditions.push('($3::text IS NULL OR incident_type = $3::text OR $3::text = $3::text)');
+      // Khi đã có tên target cụ thể (service/pod), tìm sự cố đang mở của chính service/pod đó.
+      // Giữ riêng SCALE_DOWN_CANDIDATE (tối ưu dư thừa tài nguyên) để không gộp & ghi đè tiêu đề sự cố lỗi thực sự.
+      conditions.push(`(
+        $3::text IS NULL
+        OR incident_type = $3::text
+        OR (
+          UPPER(COALESCE($3::text, '')) <> 'SCALE_DOWN_CANDIDATE'
+          AND UPPER(COALESCE(incident_type, '')) <> 'SCALE_DOWN_CANDIDATE'
+        )
+      )`);
       conditions.push(`(
         LOWER(COALESCE(target_name, '')) = LOWER($${idx}::text)
         OR ($2::text IS NOT NULL AND target_id::text = $2::text)

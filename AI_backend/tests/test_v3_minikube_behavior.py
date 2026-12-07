@@ -140,3 +140,23 @@ def test_v3_detects_oscillating_cpu_surge_and_rule_sync() -> None:
     )
     ev_types = {ev.evidence_type for ev in bundle}
     assert EvidenceType.HIGH_CPU_USAGE in ev_types
+
+
+def test_v3_blocks_scale_down_during_recent_oom_or_high_ram() -> None:
+    svc = PredictionService(MODEL_V3_PATH)
+
+    # Pattern from 03:11:46: RAM cooled from 100% down to 64% on 3 pods -> OOM still active, must NOT emit SCALE_DOWN_CANDIDATE
+    oom_cooling_seq = _make_seq(
+        [(13.14, 100.0, 12.0, 0.4, 9.95, 0.0, 0, 3)] * 7
+        + [(13.14, 82.0, 12.0, 0.4, 9.0, 0.0, 0, 3)] * 2
+        + [(13.14, 64.0, 12.0, 0.4, 8.14, 0.0, 0, 3)] * 3
+    )
+    res_cooling = svc.predict("testagent4-store-app", oom_cooling_seq)
+    assert all(r.risk_type != "SCALE_DOWN_CANDIDATE" for r in res_cooling.detected_risks)
+    assert res_cooling.risk_outputs["SCALE_DOWN_CANDIDATE"].confidence <= 0.02
+
+    # Elevated steady RAM (>= 75% max / >= 60% avg) with low CPU on 3 pods must also suppress SCALE_DOWN_CANDIDATE
+    high_ram_seq = _make_seq([(4.0, 82.0, 12.0, 0.4, 6.0, 0.0, 0, 3)] * 12)
+    res_high_ram = svc.predict("testagent4-store-app", high_ram_seq)
+    assert all(r.risk_type != "SCALE_DOWN_CANDIDATE" for r in res_high_ram.detected_risks)
+    assert res_high_ram.risk_outputs["SCALE_DOWN_CANDIDATE"].confidence <= 0.02

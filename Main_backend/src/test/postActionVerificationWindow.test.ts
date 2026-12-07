@@ -1405,4 +1405,85 @@ describe('Post-action recovery verification window & pre-action sample filtering
       true
     );
   });
+
+  test('autoResolveIfRecovered preserves clean streak when resolving another unlocked incident and scale-down cycle advances recovery', async () => {
+    const executedParams: any[] = [];
+    const baseMs = Date.now() + 500_000;
+    let batchIdxCall = 0;
+
+    mock.method(WorkloadModel, 'resolveK8sTarget', async (svc: string) => ({
+      targetName: svc,
+      workloadId: null,
+      namespace: 'test-lab',
+      workloadType: 'Deployment',
+    }));
+    mock.method(pool, 'connect', async () => ({
+      query: async () => ({ rows: [], rowCount: 0 }),
+      release: () => {},
+    }));
+    mock.method(pool, 'query', async (sql: string, values?: any[]) => {
+      if (typeof sql === 'string' && sql.includes('UPDATE incidents i') && sql.includes("SET status = 'RESOLVED'")) {
+        const isSustainedCall = Array.isArray(values) && values.length === 6;
+        executedParams.push({ isSustainedCall, values });
+        if (isSustainedCall) {
+          return {
+            rows: [{ id: 'inc-locked-oom', title: 'Tràn RAM on testagent4-store-app', target_name: 'testagent4-store-app' }],
+            rowCount: 1,
+          } as any;
+        }
+        batchIdxCall += 1;
+        // On Batch 1, another unlocked SCALE_DOWN_CANDIDATE incident resolves; must not reset inc-locked-oom's streak
+        if (batchIdxCall === 1) {
+          return {
+            rows: [{ id: 'inc-scale-down-other', title: 'Tài nguyên làm việc dư thừa on testagent4-store-app', target_name: 'testagent4-store-app' }],
+            rowCount: 1,
+          } as any;
+        }
+        return { rows: [], rowCount: 0 } as any;
+      }
+      return { rows: [], rowCount: 0 } as any;
+    });
+
+    const mkCleanBatch = (offsetIdx: number): ITelemetrySample[] =>
+      Array.from({ length: 12 }, (_, idx) => ({
+        cpu: 4.0,
+        ram: 38.0,
+        disk: 12,
+        request_rate: 0.4,
+        latency: 5.0,
+        http_5xx_rate: 0,
+        pod_restart_count: 0,
+        replica_count: 2,
+        time_bucket: new Date(baseMs + offsetIdx * 65_000 + idx * 5_000).toISOString(),
+      }));
+
+    // Simulate Cycle 1 via tumbling 12/12 batch where surplus scale-down RCA triggered on an idle healthy workload
+    mock.method(TelemetryBufferService, 'getDisplayPoints', async () => mkCleanBatch(0) as any);
+    mock.method(TelemetryBufferService, 'getFreshBatch', async () => ({
+      organizationId: ORG_ID,
+      clusterId: CLUSTER_ID,
+      points: mkCleanBatch(0),
+      latestTimeBucket: new Date(baseMs + 11 * 5_000),
+    }) as any);
+    mock.method(TelemetryPipelineService, 'verifyPendingActionsOnFallback', async () => {});
+    mock.method(TelemetryAggregatorService, 'evaluateAndDiagnoseService', async () => ({
+      service_id: 'streak-keep-svc',
+      evaluated_at: new Date().toISOString(),
+      rca_triggered: true,
+      rca_trigger_reason: 'SRE Policy detected surplus replicas (3 > min 2) with sustained idle load',
+      rule_evaluation: { anomalies: [], requires_rca: false },
+      rca_diagnosis: null,
+    }) as any);
+
+    await TelemetryPipelineService.processServiceBatch('streak-keep-svc', ORG_ID, CLUSTER_ID);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await TelemetryPipelineService.autoResolveIfRecovered('streak-keep-svc', CLUSTER_ID, mkCleanBatch(1), ORG_ID);
+    assert.strictEqual(executedParams.some((c) => c.isSustainedCall), false);
+
+    // Cycle 3 must reach sustained streak >= 3 using Cycle 1 start timestamp and unlock inc-locked-oom
+    await TelemetryPipelineService.autoResolveIfRecovered('streak-keep-svc', CLUSTER_ID, mkCleanBatch(2), ORG_ID);
+    const sustainedCalls = executedParams.filter((c) => c.isSustainedCall);
+    assert.strictEqual(sustainedCalls.length, 1);
+    assert.strictEqual(sustainedCalls[0].values[5], new Date(baseMs).toISOString());
+  });
 });

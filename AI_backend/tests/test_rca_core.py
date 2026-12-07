@@ -847,3 +847,69 @@ def test_case_18_database_historical_restarts_flat_sequence_remains_cache(agent,
     assert conclusion.cause_code == "database_cache_utilization"
 
 
+def test_case_19_database_cache_83_pct_with_oom_risk_stays_cache(agent, metrics_agent, log_agent, kube_agent):
+    """19. MongoDB WiredTiger cache đạt 83-85% trên container 1Gi không OOM/restart -> database_cache_utilization."""
+    from app.agents.recommendation_agent import RecommendationAgent
+    from app.schemas.prediction import GRUMetricPoint, HeadPrediction, RiskScore
+
+    metric_sequence = [
+        GRUMetricPoint(
+            cpu=4.0,
+            ram=82.5 + 0.1 * i,
+            disk=41.8,
+            request_rate=0.4,
+            latency=4.0,
+            http_5xx_rate=0.0,
+            pod_restart_count=1,
+            replica_count=1,
+        )
+        for i in range(12)
+    ]
+    payload = RCARequest(
+        service_id="mongodb",
+        metrics=MetricPoint(cpu=4.2, ram=83.6, disk=41.8, latency=4.0, request_rate=0.4, http_5xx_rate=0.0, pod_restart_count=1, replica_count=1),
+        metric_sequence=metric_sequence,
+        logs=[],
+        kubernetes=KubernetesData(
+            pod_name="mongodb-0",
+            workload_name="mongodb",
+            workload_type="StatefulSet",
+            pod_status="Running",
+            restart_count=1,
+            desired_replicas=1,
+            available_replicas=1,
+        ),
+    )
+    pred = PredictionResponse(
+        service_id="mongodb",
+        threshold=0.5,
+        status="RISK_DETECTED",
+        overall_risk_score=0.88,
+        detected_risks=[RiskScore(risk_type="OOM", confidence=0.88)],
+        risk_outputs={
+            "CPU_OVERLOAD": HeadPrediction(confidence=0.01),
+            "OOM": HeadPrediction(confidence=0.88),
+            "DISK_FULL": HeadPrediction(confidence=0.0),
+            "HIGH_LATENCY": HeadPrediction(confidence=0.0),
+            "HTTP_5XX_SPIKE": HeadPrediction(confidence=0.0),
+            "TRAFFIC_OVERLOAD": HeadPrediction(confidence=0.0),
+        },
+    )
+    conclusion = agent.analyze(
+        prediction=pred,
+        metrics=metrics_agent.analyze(payload.metrics),
+        logs=log_agent.analyze(payload.logs or []),
+        kubernetes=kube_agent.analyze(payload.kubernetes),
+        kubernetes_raw=payload.kubernetes,
+        payload=payload,
+    )
+    assert conclusion.cause_code == "database_cache_utilization"
+    rec = RecommendationAgent().recommend(
+        conclusion=conclusion,
+        kubernetes=payload.kubernetes,
+        metrics=payload.metrics,
+    )
+    assert rec.action == "NO_ACTION"
+
+
+
