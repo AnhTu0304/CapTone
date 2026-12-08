@@ -870,6 +870,48 @@ export class TelemetryAggregatorService {
     };
   }
 
+  private static readonly SECURITY_LOG_WINDOW_MS = 120_000;
+
+  /**
+   * Extract failed-auth / security flood source IP from only recent active logs
+   * so historical brute-force bursts from minutes ago cannot keep re-triggering RCA at 0 req/s.
+   */
+  public static extractRecentSecurityAnomaly(
+    logs: string[],
+    windowMs: number = TelemetryAggregatorService.SECURITY_LOG_WINDOW_MS,
+    nowMs: number = Date.now()
+  ): { topAttackerIp: string | null; topFailedAuthCount: number; hasSecurityAnomaly: boolean } {
+    const secIpCounts = new Map<string, number>();
+    for (const line of logs || []) {
+      if (typeof line !== 'string' || !line) continue;
+      const tsMatch = line.match(/^\[(\d{4}-\d{2}-\d{2}T[^\]]+)\]/);
+      if (tsMatch && tsMatch[1]) {
+        const occurredMs = Date.parse(tsMatch[1]);
+        if (Number.isFinite(occurredMs) && nowMs - occurredMs > windowMs) {
+          continue;
+        }
+      }
+      const secMatch = line.match(/Failed auth attempt from\s+([0-9a-fA-F.:]+)/i);
+      if (secMatch && secMatch[1]) {
+        const ip = secMatch[1];
+        secIpCounts.set(ip, (secIpCounts.get(ip) || 0) + 1);
+      }
+    }
+    let topAttackerIp: string | null = null;
+    let topFailedAuthCount = 0;
+    for (const [ip, cnt] of secIpCounts.entries()) {
+      if (cnt > topFailedAuthCount) {
+        topAttackerIp = ip;
+        topFailedAuthCount = cnt;
+      }
+    }
+    return {
+      topAttackerIp,
+      topFailedAuthCount,
+      hasSecurityAnomaly: Boolean(topAttackerIp && topFailedAuthCount >= 5),
+    };
+  }
+
   /**
    * 3. End-to-End Orchestration:
    * Aggregates Telemetry Sequence -> Evaluates Rule Engine -> Invokes GRU ->
@@ -1075,24 +1117,12 @@ export class TelemetryAggregatorService {
         isScaleDownCooldownReady
     );
 
-    // Extract security / failed-auth anomaly signal from active container logs (e.g., G3_NET_IP_FLOOD)
-    const secIpCounts = new Map<string, number>();
-    for (const line of rcaContext.logs || []) {
-      const secMatch = line.match(/Failed auth attempt from\s+([0-9a-fA-F.:]+)/i);
-      if (secMatch && secMatch[1]) {
-        const ip = secMatch[1];
-        secIpCounts.set(ip, (secIpCounts.get(ip) || 0) + 1);
-      }
-    }
-    let topAttackerIp: string | null = null;
-    let topFailedAuthCount = 0;
-    for (const [ip, cnt] of secIpCounts.entries()) {
-      if (cnt > topFailedAuthCount) {
-        topAttackerIp = ip;
-        topFailedAuthCount = cnt;
-      }
-    }
-    const hasSecurityAnomaly = Boolean(topAttackerIp && topFailedAuthCount >= 5);
+    // Extract security / failed-auth anomaly signal strictly from recent active logs (e.g., G3_NET_IP_FLOOD)
+    const {
+      topAttackerIp,
+      topFailedAuthCount,
+      hasSecurityAnomaly,
+    } = TelemetryAggregatorService.extractRecentSecurityAnomaly(rcaContext.logs || []);
 
     if (forceRca) {
       rcaTriggered = true;

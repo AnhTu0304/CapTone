@@ -980,7 +980,7 @@ class RecommendationAgent:
         # ========================================================
         # Target & Playbook Resolution
         # ========================================================
-        if action in {"RESTART_DEPLOYMENT", "ROLLBACK_DEPLOYMENT", "SCALE_REPLICAS"}:
+        if action in {"RESTART_DEPLOYMENT", "ROLLBACK_DEPLOYMENT", "SCALE_REPLICAS", "TEMPORARY_IP_BLOCK"}:
             target_type = "DEPLOYMENT"
             target_name = kubernetes.workload_name or (kubernetes.deployment.version if kubernetes.deployment else None) or "deployment"
             target_id = kubernetes.workload_id or target_id
@@ -1014,6 +1014,12 @@ class RecommendationAgent:
                 latest_err=latest_err,
             )
 
+        blocked_source_ip = (
+            str(security.source_ip).strip()
+            if action == "TEMPORARY_IP_BLOCK" and security and getattr(security, "source_ip", None)
+            else ""
+        ) or None
+
         action_params = ActionParameters(
             faulty_pod_id=target_id if target_type == "POD" else None,
             faulty_pod_name=target_name if target_type == "POD" else None,
@@ -1022,6 +1028,9 @@ class RecommendationAgent:
             recommended_destination_node=recommended_dest_node,
             destination_node_id=dest_node_id,
             target_replicas=target_replicas if action == "SCALE_REPLICAS" else None,
+            ip=blocked_source_ip,
+            source_ip=blocked_source_ip,
+            duration_minutes=15 if blocked_source_ip else None,
             is_primary_database=is_primary,
             consecutive_failures=consecutive_failures,
             circuit_breaker_tripped=circuit_breaker_tripped,

@@ -86,8 +86,13 @@ export interface RecommendationResult {
     faulty_node_name?: string | null;
     recommended_destination_node?: string | null;
     destination_node_id?: string | null;
+    target_replicas?: number | null;
+    ip?: string | null;
+    source_ip?: string | null;
+    duration_minutes?: number | null;
     consecutive_failures?: number | null;
     circuit_breaker_tripped?: boolean | null;
+    blocked_actions?: string[];
     manual_playbook?: string[];
   } | null;
 }
@@ -195,7 +200,7 @@ const CAUSE_TO_INCIDENT_TYPE: Record<string, string> = {
   'Workload underutilized (scale down opportunity)': 'SCALE_DOWN_CANDIDATE',
 };
 
-function buildSpecificIncidentTitle(
+export function buildSpecificIncidentTitle(
   cause: string,
   serviceId: string,
   incidentType: string,
@@ -208,10 +213,20 @@ function buildSpecificIncidentTitle(
     http_5xx_rate?: number;
     pod_restart_count?: number;
   },
-  evidence: string[] = []
+  evidence: string[] = [],
+  security?: { source_ip?: string | null } | null
 ): string {
   const evText = evidence.join(' ');
   const normType = String(incidentType || '').toUpperCase();
+  const secIp = security?.source_ip ? String(security.source_ip).trim() : null;
+  const evSecurityIp =
+    evText.match(/(?:brute[- ]?force|tấn công|ip flood|abusive traffic|failed_auth|from)[^\n]*?\b(?:ip|nguồn|from)\s+([0-9a-fA-F.:]+)/i)?.[1] ||
+    evText.match(/\bIP\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\b/i)?.[1] ||
+    null;
+  const attackerIp = secIp || evSecurityIp;
+  const hasSecurityAttackSignal =
+    Boolean(secIp) ||
+    /brute[- ]?force|tấn công|ip flood|abusive traffic|failed_auth|temporary_ip_block|failed auth attempt/i.test(`${evText} ${cause}`);
 
   if (normType === 'OOM' || cause === 'Container memory exhausted') {
     const isOom137 = /137|OOMKilled/i.test(evText);
@@ -240,7 +255,14 @@ function buildSpecificIncidentTitle(
   }
   if (normType === 'TRAFFIC_OVERLOAD' || cause === 'Traffic overload') {
     const reqRate = Math.round(Number(metrics?.request_rate || 0));
-    return `Quá tải lưu lượng truy cập (${reqRate} req/s) on ${serviceId}`;
+    if (hasSecurityAttackSignal && attackerIp) {
+      return reqRate > 0
+        ? `Tấn công Brute-Force / IP Flood (${attackerIp}, ${reqRate} req/s) on ${serviceId}`
+        : `Tấn công Brute-Force / IP Flood (${attackerIp}) on ${serviceId}`;
+    }
+    return reqRate > 0
+      ? `Quá tải lưu lượng truy cập (${reqRate} req/s) on ${serviceId}`
+      : `Quá tải lưu lượng truy cập (Traffic Overload) on ${serviceId}`;
   }
   if (normType === 'UNSTABLE_POD' || cause === 'Unstable application pod') {
     if (/CrashLoopBackOff/i.test(evText)) {
@@ -268,6 +290,12 @@ function buildSpecificIncidentTitle(
     return `Lỗi cấu hình Liveness/Readiness Probe on ${serviceId}`;
   }
   if (normType === 'NETWORK_DEGRADATION' || cause === 'Network degradation') {
+    if (hasSecurityAttackSignal && attackerIp) {
+      const reqRate = Math.round(Number(metrics?.request_rate || 0));
+      return reqRate > 0
+        ? `Tấn công Brute-Force / IP Flood (${attackerIp}, ${reqRate} req/s) on ${serviceId}`
+        : `Tấn công Brute-Force / IP Flood (${attackerIp}) on ${serviceId}`;
+    }
     return `Suy giảm kết nối mạng cụm (Network Degradation) on ${serviceId}`;
   }
   if (normType === 'SCHEDULING_FAILURE' || cause === 'Kubernetes scheduling failure') {
@@ -1303,7 +1331,8 @@ export class AiService {
         input.service_id,
         incidentType,
         input.metrics,
-        aiResponse.evidence
+        aiResponse.evidence,
+        (input as any).security
       );
       const incidentSeverity =
         aiResponse.recommendation?.action === 'NO_ACTION' &&

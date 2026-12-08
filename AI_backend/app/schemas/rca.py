@@ -167,6 +167,9 @@ class ActionParameters(BaseModel):
     recommended_destination_node: str | None = None
     destination_node_id: str | None = None
     target_replicas: int | None = None
+    ip: str | None = None
+    source_ip: str | None = None
+    duration_minutes: int | None = None
     is_primary_database: bool | None = None
     consecutive_failures: int | None = None
     circuit_breaker_tripped: bool | None = None

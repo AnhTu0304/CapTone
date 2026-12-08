@@ -4,6 +4,8 @@ import { RuleEngineService } from '../services/ruleEngine.service';
 import { IncidentModel } from '../models/incident.model';
 import { HealingActionModel } from '../models/healingAction.model';
 import { WorkloadModel } from '../models/workload.model';
+import { TelemetryAggregatorService } from '../services/telemetryAggregator.service';
+import { buildSpecificIncidentTitle } from '../services/ai.service';
 import { pool } from '../config/database';
 import { closeRedis } from '../config/redis';
 
@@ -314,5 +316,66 @@ describe('Incident Deduplication, Rule 5 Delta Restarts & K8s Target Resolution'
     });
     assert.strictEqual(queries.length, 4);
     assert.ok(!queries[2].sql.includes("h.execution_status = 'PENDING'"));
+  });
+
+  test('TelemetryAggregatorService.extractRecentSecurityAnomaly ignores stale brute-force logs (>2m) while catching active ones', () => {
+    const nowMs = Date.parse('2026-12-08T05:50:00.000Z');
+    const staleIso = new Date(nowMs - 8 * 60_000).toISOString();
+    const recentIso = new Date(nowMs - 30_000).toISOString();
+
+    const staleLogs = Array.from({ length: 12 }, () =>
+      `[${staleIso}] [ERROR] [SECURITY_ANOMALY] Failed auth attempt from 203.0.113.50 on /api/auth/login (HTTP 401)`
+    );
+    const staleRes = TelemetryAggregatorService.extractRecentSecurityAnomaly(staleLogs, 120_000, nowMs);
+    assert.strictEqual(staleRes.hasSecurityAnomaly, false);
+    assert.strictEqual(staleRes.topFailedAuthCount, 0);
+
+    const activeLogs = Array.from({ length: 6 }, () =>
+      `[${recentIso}] [ERROR] [SECURITY_ANOMALY] Failed auth attempt from 203.0.113.50 on /api/auth/login (HTTP 401)`
+    );
+    const activeRes = TelemetryAggregatorService.extractRecentSecurityAnomaly([...staleLogs, ...activeLogs], 120_000, nowMs);
+    assert.strictEqual(activeRes.hasSecurityAnomaly, true);
+    assert.strictEqual(activeRes.topAttackerIp, '203.0.113.50');
+    assert.strictEqual(activeRes.topFailedAuthCount, 6);
+  });
+
+  test('buildSpecificIncidentTitle formats brute-force attacks with IP and never shows 0 req/s', () => {
+    const idleAttackTitle = buildSpecificIncidentTitle(
+      'Network degradation',
+      'testagent4-store-app',
+      'TRAFFIC_OVERLOAD',
+      { request_rate: 0 },
+      ['Phát hiện lưu lượng tấn công / brute-force từ IP 203.0.113.50 (failed_auth=30, rate=6.0 req/s).'],
+      { source_ip: '203.0.113.50' }
+    );
+    assert.strictEqual(
+      idleAttackTitle,
+      'Tấn công Brute-Force / IP Flood (203.0.113.50) on testagent4-store-app'
+    );
+
+    const activeAttackTitle = buildSpecificIncidentTitle(
+      'Network degradation',
+      'testagent4-store-app',
+      'NETWORK_DEGRADATION',
+      { request_rate: 137 },
+      ['Phát hiện tấn công brute-force'],
+      { source_ip: '203.0.113.50' }
+    );
+    assert.strictEqual(
+      activeAttackTitle,
+      'Tấn công Brute-Force / IP Flood (203.0.113.50, 137 req/s) on testagent4-store-app'
+    );
+
+    const overloadZeroTitle = buildSpecificIncidentTitle(
+      'Traffic overload',
+      'testagent4-store-app',
+      'TRAFFIC_OVERLOAD',
+      { request_rate: 0 },
+      []
+    );
+    assert.strictEqual(
+      overloadZeroTitle,
+      'Quá tải lưu lượng truy cập (Traffic Overload) on testagent4-store-app'
+    );
   });
 });

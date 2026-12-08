@@ -1891,6 +1891,15 @@ export class TelemetryPipelineService {
         ) RETURNING id;
       `;
 
+      const targetPod = rca.target?.id || rca.target?.name;
+      const actionParams = {
+        ...(rca.recommendation.action_parameters || {}),
+        pod_name: targetPod,
+        pod_id: targetPod,
+        faulty_node_name: rca.recommendation.target_node || rca.recommendation.action_parameters?.faulty_node_name,
+        recommended_destination_node: rca.recommendation.action_parameters?.recommended_destination_node,
+      };
+
       const initialResult = {
         status: 'RUNNING',
         policy_id: policy.policy_id,
@@ -1898,6 +1907,7 @@ export class TelemetryPipelineService {
         action: policy.action_name,
         target: canonicalTargetName,
         namespace: targetNamespace,
+        params: actionParams,
         triggered_by: 'Autonomous Policy Engine',
         started_at: new Date().toISOString(),
       };
@@ -1992,7 +2002,6 @@ export class TelemetryPipelineService {
       const attemptId = execLock?.attempt?.id || null;
 
       // 3. Dispatch action over WebSocket to Kubernetes Agent using canonical workload + namespace + strict routing!
-      const targetPod = rca.target?.id || rca.target?.name;
       const dispatchResult = await dispatchHealingActionToAgent({
         action_id: actionId,
         action_type: policy.action_code || 'RESTART_POD',
@@ -2001,13 +2010,7 @@ export class TelemetryPipelineService {
         cluster_id: (rca as any)?.cluster_id,
         environment_id: environmentId,
         organization_id: policy.organization_id,
-        params: {
-          ...(rca.recommendation.action_parameters || {}),
-          pod_name: targetPod,
-          pod_id: targetPod,
-          faulty_node_name: rca.recommendation.target_node || rca.recommendation.action_parameters?.faulty_node_name,
-          recommended_destination_node: rca.recommendation.action_parameters?.recommended_destination_node,
-        },
+        params: actionParams,
       });
 
       console.log(`📡 [AutonomousSelfHealing] Action dispatched to agent: ${dispatchResult.dispatched ? 'SUCCESS' : 'NO AGENT (FAILED)'}`);

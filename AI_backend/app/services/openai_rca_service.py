@@ -12,7 +12,7 @@ from app.schemas.logs import LogAnalysisResult
 from app.schemas.metrics import MetricsAnalysisResult
 from app.schemas.prediction import PredictionResponse
 from app.agents.recommendation_agent import _extract_latest_failure_detail, assess_k8s_pod_health
-from app.schemas.rca import LLMRCAResult, RCARequest, RecommendationResult
+from app.schemas.rca import ActionParameters, LLMRCAResult, RCARequest, RecommendationResult
 
 
 logger = logging.getLogger(__name__)
@@ -362,5 +362,33 @@ class OpenAIRCAService:
                     rec.action_parameters.manual_playbook = fb.action_parameters.manual_playbook
                 if rec.action_parameters.target_replicas is None and fb.action_parameters.target_replicas is not None:
                     rec.action_parameters.target_replicas = fb.action_parameters.target_replicas
+                if not rec.action_parameters.ip and fb.action_parameters.ip:
+                    rec.action_parameters.ip = fb.action_parameters.ip
+                if not rec.action_parameters.source_ip and fb.action_parameters.source_ip:
+                    rec.action_parameters.source_ip = fb.action_parameters.source_ip
+                if rec.action_parameters.duration_minutes is None and fb.action_parameters.duration_minutes is not None:
+                    rec.action_parameters.duration_minutes = fb.action_parameters.duration_minutes
+
+        if (
+            result.recommendation.action == "TEMPORARY_IP_BLOCK"
+            and has_ip_anomaly
+            and security
+            and getattr(security, "source_ip", None)
+        ):
+            clean_ip = str(security.source_ip).strip()
+            if clean_ip:
+                if result.recommendation.action_parameters is None:
+                    result.recommendation.action_parameters = ActionParameters(
+                        ip=clean_ip,
+                        source_ip=clean_ip,
+                        duration_minutes=15,
+                    )
+                else:
+                    if not result.recommendation.action_parameters.ip:
+                        result.recommendation.action_parameters.ip = clean_ip
+                    if not result.recommendation.action_parameters.source_ip:
+                        result.recommendation.action_parameters.source_ip = clean_ip
+                    if result.recommendation.action_parameters.duration_minutes is None:
+                        result.recommendation.action_parameters.duration_minutes = 15
 
         return result

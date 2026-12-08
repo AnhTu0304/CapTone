@@ -316,6 +316,10 @@ def test_openai_action_guard_allows_ip_block_with_complete_security_evidence():
         _temporary_ip_block_result(), payload
     )
     assert guarded.recommendation.action == "TEMPORARY_IP_BLOCK"
+    assert guarded.recommendation.action_parameters is not None
+    assert guarded.recommendation.action_parameters.ip == "203.0.113.10"
+    assert guarded.recommendation.action_parameters.source_ip == "203.0.113.10"
+    assert guarded.recommendation.action_parameters.duration_minutes == 15
 
 
 def test_openai_action_guard_uses_other_action_without_security_evidence():
@@ -990,3 +994,55 @@ def test_rca_enterprise_mongodb_circuit_breaker_and_node_correlation():
     assert params["circuit_breaker_tripped"] is True
     assert len(params["manual_playbook"]) == 3
     assert any("rs.stepDown(60)" in step for step in params["manual_playbook"])
+
+
+def test_temporary_ip_block_propagates_source_ip_and_duration_in_action_parameters():
+    from tests.hmac_client import SignedTestClient as TestClient
+    from app.main import app
+
+    payload = {
+        "request_id": "req-ip-block-params-001",
+        "incident_id": "inc-ip-block-params-001",
+        "cluster_id": "9ea1db42-7524-4238-8716-315cbe0d0b39",
+        "namespace": "test-lab",
+        "service_id": "testagent4-store-app",
+        "workload_type": "Deployment",
+        "metrics": {
+            "cpu": 18.0,
+            "ram": 30.0,
+            "disk": 12.0,
+            "request_rate": 137.2,
+            "latency": 35.0,
+            "http_5xx_rate": 0.0,
+            "pod_restart_count": 0,
+            "replica_count": 2,
+        },
+        "security": {
+            "source_ip": "203.0.113.50",
+            "request_rate": 137.2,
+            "failed_auth_count": 30,
+            "request_anomaly": True,
+            "auth_anomaly": True,
+        },
+        "security_policy": {
+            "request_threshold": 40.0,
+            "failed_auth_threshold": 5,
+            "failed_auth_window_seconds": 60,
+        },
+    }
+
+    with TestClient(app) as client:
+        response = client.post("/api/v1/rca", json=payload)
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    rec = body["recommendation"]
+    assert rec["action"] == "TEMPORARY_IP_BLOCK"
+    assert rec["target_type"] == "DEPLOYMENT"
+    assert rec["target_name"] == "testagent4-store-app"
+
+    params = rec["action_parameters"]
+    assert params is not None
+    assert params["ip"] == "203.0.113.50"
+    assert params["source_ip"] == "203.0.113.50"
+    assert params["duration_minutes"] == 15
