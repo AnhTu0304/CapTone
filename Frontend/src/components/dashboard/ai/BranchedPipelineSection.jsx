@@ -146,6 +146,10 @@ export const BranchedPipelineSection = ({
   onSelectSimulatedCause,
   verifyOutcomeMode = 'auto',
   onChangeVerifyOutcome,
+  activeInspectorId = null,
+  onInspectAgent = null,
+  onHoverAgent = null,
+  onLeaveAgent = null,
 }) => {
   const { t } = useTranslation('dashboard');
   const branchedContextAgents = useMemo(() => getBranchedContextAgents(t), [t]);
@@ -1905,8 +1909,37 @@ export const BranchedPipelineSection = ({
         else if (ag.id === 'k8s_event' && isAgentConnected && !isSimulating) subInfo = pipelineContext?.rcaAgentsSummary?.k8sEventSub || ag.role;
         else if (ag.id === 'history' && isAgentConnected && !isSimulating) subInfo = pipelineContext?.rcaAgentsSummary?.historySub || t('pipeline.branched.agent.historyFallback', { count: pipelineContext?.totalServiceIncidentsCount ?? 0 });
 
+        const d2AgInspectorId = `agent:${ag.id}`;
+        const isD2AgSelected = activeInspectorId === d2AgInspectorId;
+
         return (
-          <div key={ag.id} data-testid={`d2-agent-${ag.id}`} style={{ position: 'absolute', left: `${AG_X}px`, top: `${y}px`, width: `${AG_W}px`, height: `${AG_H}px`, backgroundColor: '#FFFFFF', borderRadius: '12px', border: `1.5px solid ${isAgActive && !isCalmAuditCooldown ? ag.color : '#CBD5E1'}`, boxShadow: isAgActive && !isCalmAuditCooldown ? `0 8px 20px ${ag.color}2E` : '0 3px 10px rgba(15, 23, 42, 0.05)', padding: '11px 13px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', opacity: flowState.isFlowActive && !isAgActive ? (isAgCleanScanned ? 0.8 : 0.56) : 1, zIndex: 12, transition: 'all 0.2s ease' }}>
+          <div
+            key={ag.id}
+            data-testid={`d2-agent-${ag.id}`}
+            data-inspector-trigger="true"
+            role={onInspectAgent ? 'button' : undefined}
+            tabIndex={onInspectAgent ? 0 : undefined}
+            onMouseDown={(e) => e.stopPropagation()}
+            onMouseEnter={(e) => {
+              if (!onHoverAgent) return;
+              e.stopPropagation();
+              onHoverAgent(e, d2AgInspectorId);
+            }}
+            onMouseLeave={() => onLeaveAgent && onLeaveAgent(d2AgInspectorId)}
+            onClick={(e) => {
+              if (!onInspectAgent) return;
+              e.stopPropagation();
+              onInspectAgent(e, d2AgInspectorId);
+            }}
+            onKeyDown={(e) => {
+              if (!onInspectAgent) return;
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onInspectAgent(e, d2AgInspectorId);
+              }
+            }}
+            style={{ position: 'absolute', left: `${AG_X}px`, top: `${y}px`, width: `${AG_W}px`, height: `${AG_H}px`, backgroundColor: '#FFFFFF', borderRadius: '12px', border: `1.5px solid ${isD2AgSelected ? ag.color : isAgActive && !isCalmAuditCooldown ? ag.color : '#CBD5E1'}`, boxShadow: isD2AgSelected ? `0 8px 20px ${ag.color}36` : isAgActive && !isCalmAuditCooldown ? `0 8px 20px ${ag.color}2E` : '0 3px 10px rgba(15, 23, 42, 0.05)', padding: '11px 13px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', opacity: flowState.isFlowActive && !isAgActive ? (isAgCleanScanned ? 0.8 : 0.56) : 1, zIndex: isD2AgSelected ? 16 : 12, cursor: onInspectAgent ? 'pointer' : 'default', transition: 'all 0.2s ease' }}
+          >
             <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isAgActive && !isCalmAuditCooldown ? ag.color : '#94A3B8', border: '2px solid #FFFFFF' }} />
             {(ag.id === 'log' || ag.id === 'k8s_event') && (
               <div style={{ position: 'absolute', left: '-5px', top: '84px', transform: 'translateY(-50%)', width: '10px', height: '10px', borderRadius: '50%', backgroundColor: isAgActive && !isCalmAuditCooldown ? ag.color : '#FFFFFF', border: `2px solid ${ag.color}` }} />
@@ -1966,7 +1999,26 @@ export const BranchedPipelineSection = ({
           <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isCalmAuditCooldown ? '#94A3B8' : (flowState.activeCauseObj?.color || '#7C3AED'), border: '2px solid #FFFFFF' }} />
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-              <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#7C3AED', display: 'inline-flex', alignItems: 'center', gap: '5px' }}><Sparkles size={13} /> ROOTCAUSE AGENT</span>
+              <button
+                type="button"
+                data-testid="d2-agent-rca"
+                data-inspector-trigger="true"
+                onMouseDown={(e) => e.stopPropagation()}
+                onMouseEnter={(e) => {
+                  if (!onHoverAgent) return;
+                  e.stopPropagation();
+                  onHoverAgent(e, 'agent:rca');
+                }}
+                onMouseLeave={() => onLeaveAgent && onLeaveAgent('agent:rca')}
+                onClick={(e) => {
+                  if (!onInspectAgent) return;
+                  e.stopPropagation();
+                  onInspectAgent(e, 'agent:rca');
+                }}
+                style={{ fontSize: '0.68rem', fontWeight: 800, color: '#7C3AED', display: 'inline-flex', alignItems: 'center', gap: '5px', border: `1px solid ${activeInspectorId === 'agent:rca' ? '#7C3AED' : 'transparent'}`, background: activeInspectorId === 'agent:rca' ? '#F5F3FF' : 'transparent', borderRadius: '6px', padding: '1px 5px', cursor: onInspectAgent ? 'pointer' : 'inherit' }}
+              >
+                <Sparkles size={13} /> ROOTCAUSE AGENT
+              </button>
               <span style={{ fontSize: '0.66rem', fontWeight: 800, padding: '2px 8px', borderRadius: '999px', backgroundColor: '#F5F3FF', color: '#6D28D9' }}>{t('pipeline.branched.causeCard.compactCount')}</span>
             </div>
             <div style={{ fontSize: '0.94rem', fontWeight: 800, color: '#0F172A' }}>{t('pipeline.branched.causeCard.compactTitle')}</div>
@@ -1994,7 +2046,32 @@ export const BranchedPipelineSection = ({
         <div style={{ position: 'absolute', left: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: flowState.isFlowActive && !isCalmAuditCooldown ? '#7C3AED' : '#94A3B8', border: '2px solid #FFFFFF' }} />
         <div style={{ position: 'absolute', right: '-6px', top: '50%', transform: 'translateY(-50%)', width: '12px', height: '12px', borderRadius: '50%', backgroundColor: isUnrecoveredLoop ? '#DC2626' : flowState.isFlowActive && !isCalmAuditCooldown ? '#D97706' : '#94A3B8', border: '2px solid #FFFFFF' }} />
 
-        <div style={{ padding: '11px 13px', backgroundColor: isUnrecoveredLoop ? '#FEF2F2' : isCalmAuditCooldown ? '#F8FAFC' : '#FFFBEB', borderBottom: `1px solid ${isUnrecoveredLoop ? '#FECACA' : isCalmAuditCooldown ? '#E2E8F0' : '#FDE68A'}`, borderTopLeftRadius: '12px', borderTopRightRadius: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div
+          data-testid="d2-agent-recommendation"
+          data-inspector-trigger="true"
+          role={onInspectAgent ? 'button' : undefined}
+          tabIndex={onInspectAgent ? 0 : undefined}
+          onMouseDown={(e) => e.stopPropagation()}
+          onMouseEnter={(e) => {
+            if (!onHoverAgent) return;
+            e.stopPropagation();
+            onHoverAgent(e, 'agent:recommendation');
+          }}
+          onMouseLeave={() => onLeaveAgent && onLeaveAgent('agent:recommendation')}
+          onClick={(e) => {
+            if (!onInspectAgent) return;
+            e.stopPropagation();
+            onInspectAgent(e, 'agent:recommendation');
+          }}
+          onKeyDown={(e) => {
+            if (!onInspectAgent) return;
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onInspectAgent(e, 'agent:recommendation');
+            }
+          }}
+          style={{ padding: '11px 13px', backgroundColor: isUnrecoveredLoop ? '#FEF2F2' : isCalmAuditCooldown ? '#F8FAFC' : '#FFFBEB', borderBottom: `1px solid ${activeInspectorId === 'agent:recommendation' ? '#0891B2' : isUnrecoveredLoop ? '#FECACA' : isCalmAuditCooldown ? '#E2E8F0' : '#FDE68A'}`, borderTopLeftRadius: '12px', borderTopRightRadius: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: onInspectAgent ? 'pointer' : 'default' }}
+        >
           <div style={{ display: 'flex', alignItems: 'center', gap: '7px' }}>
             <ShieldCheck size={15} color={isUnrecoveredLoop ? '#DC2626' : isCalmAuditCooldown ? '#64748B' : '#D97706'} />
             <span style={{ fontSize: '0.78rem', fontWeight: 800, color: isUnrecoveredLoop ? '#991B1B' : isCalmAuditCooldown ? '#334155' : '#92400E' }}>Recommendation & Policy</span>

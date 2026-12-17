@@ -170,13 +170,34 @@ export class IncidentModel {
     }
 
     if (params.cluster_id && params.cluster_id !== 'all') {
-      const clusterMatches = await pool.query(
-        'SELECT id, name, cluster_uid FROM clusters WHERE id::text = $1 OR name = $1 OR cluster_uid = $1',
-        [params.cluster_id]
-      );
+      let clusterSql = `
+        SELECT c.id, c.name, c.cluster_uid
+        FROM clusters c
+        LEFT JOIN environments e ON e.id = c.environment_id
+        WHERE (c.id::text = $1 OR c.name = $1 OR c.cluster_uid = $1)
+      `;
+      const clusterQueryParams: any[] = [params.cluster_id];
+      if (
+        params.organization_id &&
+        params.organization_id !== 'all' &&
+        !params.organization_id.startsWith('sandbox-') &&
+        params.organization_id !== 'org-acme'
+      ) {
+        clusterSql += ` AND e.organization_id = $2`;
+        clusterQueryParams.push(params.organization_id);
+      } else if (params.allowed_org_ids && params.allowed_org_ids.length > 0) {
+        clusterSql += ` AND e.organization_id = ANY($2::uuid[])`;
+        clusterQueryParams.push(params.allowed_org_ids);
+      }
+      const clusterMatches = await pool.query(clusterSql, clusterQueryParams);
       if (clusterMatches.rows.length > 0) {
-        const cRow = clusterMatches.rows[0];
-        const validIds = Array.from(new Set([params.cluster_id, String(cRow.id), cRow.name, cRow.cluster_uid].filter(Boolean)));
+        const validIds = Array.from(
+          new Set(
+            clusterMatches.rows.flatMap((cRow: any) =>
+              [params.cluster_id, String(cRow.id), cRow.name, cRow.cluster_uid].filter(Boolean)
+            )
+          )
+        );
         conditions.push(`i.cluster_id::text = ANY($${idx})`);
         values.push(validIds);
         idx++;

@@ -191,4 +191,73 @@ describe('RootCauseModal non-blocking UI, telemetry loading, and timeline layout
     expect(screen.getByText('Không có telemetry')).toBeInTheDocument();
     expect(screen.queryByText(/trong cơ sở dữ liệu/i)).not.toBeInTheDocument();
   });
+
+  it('displays scale-down label and accurate decision reason for resolved underutilized SCALE_REPLICAS incidents', async () => {
+    const SCALE_DOWN_ANALYSIS = {
+      service_id: 'testagent4-store-app',
+      engine: 'Deterministic Multi-Agent SRE',
+      prediction: {
+        risk_detected: true,
+        risk_type: 'SCALE_DOWN_CANDIDATE',
+        confidence: 0.83,
+        detected_risks: [{ risk_type: 'SCALE_DOWN_CANDIDATE', confidence: 0.83 }],
+      },
+      root_cause: {
+        cause: 'Workload underutilized (scale down opportunity)',
+        confidence: 0.88,
+        severity: 'LOW',
+        evidence_status: 'CONFIRMED',
+      },
+      recommendation: {
+        action: 'SCALE_REPLICAS',
+        reason: 'Dịch vụ đang dư thừa tài nguyên, đề xuất thu hẹp số bản sao Pod về 2 để tối ưu cụm.',
+        priority: 'LOW',
+        action_parameters: { target_replicas: 2 },
+      },
+      explanation: 'Tài nguyên làm việc dư thừa kéo dài, an toàn để thu hẹp bản sao về 2 Pods.',
+    };
+
+    aiService.getIncidentEvidences.mockResolvedValue([]);
+    aiService.getIncidentDetail.mockResolvedValue({
+      id: '50c5c979-0000-4000-8000-000000000001',
+      service_name: 'testagent4-store-app',
+      cluster_name: 'test',
+      incident_type: 'SCALE_DOWN_CANDIDATE',
+      status: 'RESOLVED',
+      title: 'Tài nguyên làm việc dư thừa - Có thể thu hẹp trên testagent4-store-app',
+      analysis_result: JSON.stringify(SCALE_DOWN_ANALYSIS),
+      healing_history: [
+        {
+          id: 'ha-down-1',
+          action_code: 'SCALE_REPLICAS',
+          action_name: 'Scale Replicas',
+          target_name: 'testagent4-store-app',
+          execution_status: 'COMPLETED',
+          verification_result: true,
+          verified_at: '2026-12-10T15:32:01.000Z',
+          verification_message: 'Đã điều chỉnh quy mô (SCALE_REPLICAS) dịch vụ "testagent4-store-app" sang 2 bản sao thành công.',
+          verification_details: { metrics: { replica_count: 2 } },
+        },
+      ],
+    });
+    aiService.getPredictionInputs.mockResolvedValue([]);
+
+    render(
+      <RootCauseModal
+        incident={{
+          id: 'INC-50C5C979',
+          rawId: '50c5c979-0000-4000-8000-000000000001',
+          service: 'testagent4-store-app',
+          status: 'RESOLVED',
+        }}
+        onClose={jest.fn()}
+      />
+    );
+
+    expect(await screen.findByText(/Thu hẹp bản sao Pod \(Về 2 Pods\)/)).toBeInTheDocument();
+    expect(screen.queryByText(/Tăng số lượng bản sao Pod/)).not.toBeInTheDocument();
+    expect(screen.getByText(/đề xuất thu hẹp số bản sao Pod về 2/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Cầu dao an toàn \(Circuit Breaker\) đã ngắt mạch/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Chưa cho phép giảm replica khi workload đang bất ổn/)).not.toBeInTheDocument();
+  });
 });

@@ -604,6 +604,28 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
   const isUnknown = rootCauseType === 'UNKNOWN' || String(rootCauseType).toLowerCase().includes('unknown');
   const isNoAction = recAction === 'NO_ACTION';
   const isUnknownOrNoAction = isUnknown || isNoAction;
+  const isScaleDownIncident = (() => {
+    const rcLower = String(rootCauseType || '').toLowerCase();
+    const titleLower = String(incidentTitle || '').toLowerCase();
+    const incTypeUpper = String(incidentDetail?.incident_type || incident?.incidentType || '').toUpperCase();
+    const recReasonLower = String(recReason || '').toLowerCase();
+    return Boolean(
+      incTypeUpper === 'SCALE_DOWN_CANDIDATE' ||
+      incTypeUpper === 'UNDERUTILIZED' ||
+      rcLower.includes('underutilized') ||
+      rcLower.includes('scale down') ||
+      rcLower.includes('scale_down') ||
+      rcLower.includes('tài nguyên dư thừa') ||
+      rcLower.includes('dư thừa') ||
+      titleLower.includes('tài nguyên làm việc dư thừa') ||
+      titleLower.includes('dư thừa') ||
+      titleLower.includes('thu hẹp') ||
+      recReasonLower.includes('scale down') ||
+      recReasonLower.includes('thu hẹp') ||
+      recReasonLower.includes('giảm số lượng') ||
+      recReasonLower.includes('giảm bản sao')
+    );
+  })();
   const severityUpper = severity ? String(severity).toUpperCase() : '';
   const isCriticalNoAction = isNoAction && severityUpper === 'CRITICAL';
   const occurrenceCount = Number(incidentDetail?.occurrence_count ?? incident?.occurrenceCount ?? 1);
@@ -1012,11 +1034,77 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
           item.result?.replicas ??
           (() => {
             const raw = String(item.verification_message || item.error_message || item.result?.message || rawReason || '');
-            const m = raw.match(/(?:to|lên|thành|đạt|từ \d+ đến|từ \d+ tới)\s*(\d+)\s*(?:replicas|bản sao|pod)/i) ||
+            const m = raw.match(/(?:to|lên|xuống|về|sang|thành|đạt|từ \d+ đến|từ \d+ tới|từ \d+ xuống|từ \d+ về)\s*(\d+)\s*(?:replicas|bản sao|pod)/i) ||
                       raw.match(/from \d+ to (\d+)/i) ||
                       raw.match(/(\d+)\s*(?:replicas|bản sao|pod)/i);
             return m ? parseInt(m[1], 10) : null;
           })();
+
+        // Xác định hướng điều chỉnh bản sao (Scale Up vs Scale Down) cho SCALE_REPLICAS
+        const scaleDirection = (() => {
+          const normCode = String(code || '').toUpperCase();
+          if (normCode === 'SCALE_DOWN') return 'down';
+          if (normCode === 'SCALE_UP') return 'up';
+          if (normCode !== 'SCALE_REPLICAS') return null;
+
+          const targetRep =
+            item.result?.details?.target_replicas ??
+            item.result?.details?.replicas ??
+            item.result?.replicas ??
+            item.details?.target_replicas ??
+            item.details?.replicas ??
+            replicaCount;
+          const rawMsg = String(
+            item.verification_message || item.error_message || item.result?.message || rawReason || ''
+          );
+          const fromToMatch =
+            rawMsg.match(/from\s+(\d+)\s+to\s+(\d+)/i) ||
+            rawMsg.match(/từ\s+(\d+)\s+(?:lên|xuống|về|đến|tới)\s+(\d+)/i);
+          const prevRepRaw =
+            item.result?.details?.previous_replicas ??
+            item.result?.details?.current_replicas ??
+            item.details?.previous_replicas ??
+            item.details?.current_replicas ??
+            (fromToMatch ? parseInt(fromToMatch[1], 10) : null);
+          const parsedTarget = targetRep !== null && targetRep !== undefined && !isNaN(Number(targetRep))
+            ? Number(targetRep)
+            : (fromToMatch ? parseInt(fromToMatch[2], 10) : null);
+          const parsedPrev = prevRepRaw !== null && prevRepRaw !== undefined && !isNaN(Number(prevRepRaw))
+            ? Number(prevRepRaw)
+            : null;
+
+          if (parsedPrev !== null && parsedTarget !== null) {
+            if (parsedTarget < parsedPrev) return 'down';
+            if (parsedTarget > parsedPrev) return 'up';
+          }
+
+          const actionContext = `${item.action_name || ''} ${item.result?.message || ''} ${item.verification_message || ''} ${rawReason || ''} ${item.policy_name || ''}`.toLowerCase();
+          const hasDownCue =
+            actionContext.includes('scale down') ||
+            actionContext.includes('scale_down') ||
+            actionContext.includes('scale-down') ||
+            actionContext.includes('scale in') ||
+            actionContext.includes('scale_in') ||
+            actionContext.includes('thu hẹp') ||
+            actionContext.includes('thu nhỏ') ||
+            actionContext.includes('giảm') ||
+            actionContext.includes('xuống') ||
+            actionContext.includes('underutilized') ||
+            actionContext.includes('dư thừa');
+          const hasUpCue =
+            actionContext.includes('scale up') ||
+            actionContext.includes('scale_up') ||
+            actionContext.includes('scale-up') ||
+            actionContext.includes('scale out') ||
+            actionContext.includes('scale_out') ||
+            actionContext.includes('tăng số lượng') ||
+            actionContext.includes('tăng bản sao') ||
+            actionContext.includes('mở rộng');
+
+          if (hasDownCue && !hasUpCue) return 'down';
+          if (hasUpCue && !hasDownCue) return 'up';
+          return isScaleDownIncident ? 'down' : 'up';
+        })();
 
         const metrics = item.verification_details?.metrics
           ? {
@@ -1039,6 +1127,7 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
           stepIndex: idx + 1,
           code,
           labelVi,
+          scaleDirection,
           isFailed,
           isVerifiedSuccess,
           isVerifying,
@@ -1159,6 +1248,7 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
     recDestNodeName,
     faultyNodeName,
     isDbService,
+    isScaleDownIncident,
     rawActionParams.is_primary_database,
     i18nInstance.language,
   ]);
@@ -1609,14 +1699,14 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
     if (previousActionSteps.length > 0) {
       return previousActionSteps.map((st) => {
         let actionName = ACTION_DISPLAY_NAMES[st.code] || st.labelVi || st.code;
-        if (st.code === 'SCALE_REPLICAS' || st.code === 'SCALE_UP') {
-          actionName = st.replicaCount
-            ? t('rootCause.timeline.scaleUpNameCount', { count: st.replicaCount })
-            : t('rootCause.timeline.scaleUpName');
-        } else if (st.code === 'SCALE_DOWN') {
+        if (st.code === 'SCALE_DOWN' || (st.code === 'SCALE_REPLICAS' && st.scaleDirection === 'down')) {
           actionName = st.replicaCount
             ? t('rootCause.timeline.scaleDownNameCount', { count: st.replicaCount })
             : t('rootCause.timeline.scaleDownName');
+        } else if (st.code === 'SCALE_REPLICAS' || st.code === 'SCALE_UP') {
+          actionName = st.replicaCount
+            ? t('rootCause.timeline.scaleUpNameCount', { count: st.replicaCount })
+            : t('rootCause.timeline.scaleUpName');
         }
         return {
           stepIndex: st.stepIndex,
@@ -2687,7 +2777,7 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
                     </div>
 
                     <div style={{ fontSize: '0.75rem', color: '#334155', lineHeight: 1.45 }}>
-                      {previousActionSteps.length > 0 || isCircuitBreakerActive
+                      {(isCircuitBreakerActive || (allPriorStepsFailed && isNoAction)) && !isResolved
                         ? t('rootCause.decision.circuitBreakerReason')
                         : isInsufficient
                           ? t('rootCause.decision.insufficientReason')
@@ -2758,7 +2848,7 @@ export const RootCauseModal = ({ incident, onClose, onResolve, onNavigate }) => 
                             </span>
                           </div>
                         </div>
-                        {predictedRisk === 'SCALE_DOWN_CANDIDATE' && (
+                        {predictedRisk === 'SCALE_DOWN_CANDIDATE' && !isScaleDownIncident && !isResolved && (
                           <div style={{ color: '#6B21A8', fontSize: '0.65rem', marginTop: '3px', fontStyle: 'italic' }}>
                             {t('rootCause.decision.scaleDownWarning')}
                           </div>

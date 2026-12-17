@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Depends
 from starlette.concurrency import run_in_threadpool
 
-from app.agents.historical_incident_agent import HistoricalIncidentAgent, normalize_cause
+from app.agents.historical_incident_agent import HistoricalContext, HistoricalIncidentAgent, normalize_cause
 from app.agents.kubernetes_agent import KubernetesEventAgent
 from app.agents.log_agent import LogAnalysisAgent
 from app.agents.metrics_agent import MetricsAnalysisAgent
@@ -14,7 +14,10 @@ from app.agents.recommendation_agent import RecommendationAgent
 from app.api.dependencies import get_openai_rca_service, get_prediction_service
 from app.core.internal_auth import require_internal_auth
 from app.core.otel import record_ai_prediction, record_ai_rca
-from app.schemas.rca import RCARequest, RCAResponse
+from app.schemas.kubernetes import KubernetesAnalysisResult, KubernetesData
+from app.schemas.logs import LogAnalysisResult
+from app.schemas.metrics import MetricsAnalysisResult
+from app.schemas.rca import RCARequest, RCAResponse, RecommendationResult, RootCauseResult
 from app.schemas.prediction import HeadPrediction, PredictionResponse, RiskScore
 from app.services.prediction_service import PredictionService
 from app.services.openai_rca_service import OpenAIRCAService
@@ -26,6 +29,107 @@ router = APIRouter(
     dependencies=[Depends(require_internal_auth)],
 )
 logger = logging.getLogger(__name__)
+
+
+def _build_agent_outputs(
+    payload: RCARequest,
+    metrics: MetricsAnalysisResult,
+    logs: LogAnalysisResult,
+    kubernetes: KubernetesAnalysisResult,
+    kubernetes_raw: KubernetesData,
+    historical: HistoricalContext,
+    root_cause: RootCauseResult,
+    recommendation: RecommendationResult,
+    explanation: str,
+    engine: str,
+    similar_ids: list[str],
+) -> dict[str, Any]:
+    """Assemble structured per-agent summaries for interactive pipeline inspection."""
+    cause_code = normalize_cause(root_cause.cause) or root_cause.cause
+    cause_label_vi = RootCauseAnalysisAgent.CAUSE_LABELS_VI.get(cause_code, root_cause.cause)
+    ap = recommendation.action_parameters
+    dep_info = getattr(kubernetes_raw, "deployment", None)
+    return {
+        "metrics_agent": {
+            "status": metrics.status,
+            "steps_count": len(payload.metric_sequence or []) or 1,
+            "current": payload.metrics.model_dump(),
+            "trend_slopes": metrics.trend_slopes,
+            "findings": metrics.findings,
+            "suspected_causes": metrics.suspected_causes,
+        },
+        "log_agent": {
+            "total_scanned": logs.total_logs_scanned or len(payload.logs or []),
+            "important_count": len(logs.important_logs),
+            "detected_errors": logs.detected_errors,
+            "suspected_causes": logs.suspected_causes,
+            "sample_logs": logs.important_logs[:6],
+        },
+        "k8s_event_agent": {
+            "workload_name": kubernetes_raw.workload_name or payload.service_id,
+            "workload_type": kubernetes_raw.workload_type or payload.workload_type,
+            "namespace": kubernetes_raw.namespace or payload.namespace,
+            "pod_status": kubernetes_raw.pod_status,
+            "restart_count": kubernetes_raw.restart_count,
+            "desired_replicas": dep_info.desired_replicas if dep_info and dep_info.desired_replicas is not None else kubernetes_raw.desired_replicas,
+            "available_replicas": dep_info.available_replicas if dep_info and dep_info.available_replicas is not None else kubernetes_raw.available_replicas,
+            "deployment_version": (payload.deployment.current_version if payload.deployment else None) or (dep_info.version if dep_info else None),
+            "previous_version": (payload.deployment.previous_version if payload.deployment else None) or (dep_info.previous_version if dep_info else None),
+            "faulty_pod": kubernetes.target_pod_name,
+            "target_node": kubernetes.target_node_name,
+            "recommended_destination_node": kubernetes.recommended_destination_node,
+            "exit_code_137_detected": kubernetes.exit_code_137_detected,
+            "target_node_pressure": kubernetes.target_node_pressure,
+            "events_count": len(kubernetes_raw.events or []),
+            "sample_events": (kubernetes_raw.events or [])[:5],
+            "findings": kubernetes.findings,
+            "suspected_causes": kubernetes.suspected_causes,
+        },
+        "history_agent": {
+            "candidate_count": len(payload.historical_incidents or []),
+            "matched_count": len(historical.incidents),
+            "similar_incident_ids": list(similar_ids),
+            "matched_cases": [
+                {
+                    "incident_id": item.incident_id,
+                    "service_id": item.service_id,
+                    "root_cause": item.confirmed_root_cause or item.root_cause or item.predicted_root_cause,
+                    "executed_action": item.executed_action or item.recommended_action,
+                    "action_result": item.action_result,
+                    "shared_signals": historical.shared_signals.get(item.incident_id, []),
+                }
+                for item in historical.incidents
+            ],
+        },
+        "rca_agent": {
+            "engine": engine,
+            "supported_causes_count": len(RootCauseAnalysisAgent.CAUSE_LABELS),
+            "cause": root_cause.cause,
+            "cause_code": cause_code,
+            "cause_label_vi": cause_label_vi,
+            "severity": root_cause.severity,
+            "confidence": root_cause.confidence,
+            "evidence_status": root_cause.evidence_status,
+            "evidence_for": root_cause.evidence_for[:8],
+            "evidence_against": root_cause.evidence_against[:5],
+            "missing_evidence": root_cause.missing_evidence[:5],
+            "explanation": explanation,
+        },
+        "recommendation_agent": {
+            "supported_actions_count": 10,
+            "ai_selectable_actions_count": len(RecommendationAgent.ALLOWED_ACTIONS),
+            "action": recommendation.action,
+            "priority": recommendation.priority,
+            "target_type": recommendation.target_type,
+            "target_name": recommendation.target_name,
+            "target_node": recommendation.target_node,
+            "target_replicas": ap.target_replicas if ap else None,
+            "circuit_breaker_tripped": bool(ap.circuit_breaker_tripped) if ap else False,
+            "blocked_actions": list(ap.blocked_actions) if ap else [],
+            "reason": recommendation.reason,
+            "manual_playbook": list(ap.manual_playbook) if ap else [],
+        },
+    }
 
 
 @router.post("/rca", response_model=RCAResponse)
@@ -160,6 +264,19 @@ async def analyze_root_cause(
                     llm_result.recommendation = recommendation.model_copy(deep=True)
                     llm_result.explanation = conclusion.explanation
                 record_ai_rca("openai", "success", time.perf_counter() - rca_started)
+                agent_outputs = _build_agent_outputs(
+                    payload=payload,
+                    metrics=metrics,
+                    logs=logs,
+                    kubernetes=kubernetes,
+                    kubernetes_raw=kubernetes_raw,
+                    historical=historical,
+                    root_cause=llm_result.root_cause,
+                    recommendation=llm_result.recommendation,
+                    explanation=llm_result.explanation,
+                    engine="OpenAI GPT-4o-mini",
+                    similar_ids=llm_result.similar_incident_ids,
+                )
                 return RCAResponse(
                     service_id=payload.service_id,
                     prediction=prediction,
@@ -181,6 +298,7 @@ async def analyze_root_cause(
                     missing_evidence=llm_result.root_cause.missing_evidence,
                     related_risks=llm_result.root_cause.related_risks,
                     symptoms=llm_result.root_cause.symptoms,
+                    agent_outputs=agent_outputs,
                 )
             except Exception as exc:
                 # Availability of an external model must not make incident analysis unavailable.
@@ -188,6 +306,20 @@ async def analyze_root_cause(
                 record_ai_rca("openai", "error", time.perf_counter() - rca_started)
 
         record_ai_rca("deterministic", "success", time.perf_counter() - rca_started)
+        det_similar_ids = conclusion.similar_incident_ids or []
+        agent_outputs = _build_agent_outputs(
+            payload=payload,
+            metrics=metrics,
+            logs=logs,
+            kubernetes=kubernetes,
+            kubernetes_raw=kubernetes_raw,
+            historical=historical,
+            root_cause=conclusion.result,
+            recommendation=recommendation,
+            explanation=conclusion.explanation,
+            engine="Deterministic Multi-Agent SRE",
+            similar_ids=det_similar_ids,
+        )
         return RCAResponse(
             service_id=payload.service_id,
             prediction=prediction,
@@ -196,7 +328,7 @@ async def analyze_root_cause(
             recommendation=recommendation,
             explanation=conclusion.explanation,
             historical_context_used=conclusion.historical_context_used,
-            similar_incident_ids=conclusion.similar_incident_ids or [],
+            similar_incident_ids=det_similar_ids,
             workload_id=payload.workload_id,
             namespace=payload.namespace,
             cluster_id=payload.cluster_id,
@@ -209,6 +341,7 @@ async def analyze_root_cause(
             missing_evidence=conclusion.result.missing_evidence,
             related_risks=conclusion.result.related_risks,
             symptoms=conclusion.result.symptoms,
+            agent_outputs=agent_outputs,
         )
     except Exception:
         record_ai_rca(provider_label, "error", time.perf_counter() - rca_started)

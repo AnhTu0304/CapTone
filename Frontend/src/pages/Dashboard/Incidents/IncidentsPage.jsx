@@ -380,12 +380,13 @@ const mapBackendIncidentToUI = (item, registeredWorkloads = []) => {
 export const IncidentsPage = ({ onNavigate }) => {
   const { t, i18n: i18nInstance } = useTranslation('dashHealing');
   const { currentOrg, currentEnv, envList, refreshActiveIncidents } = useDashboard();
-  const [selectedCluster, setSelectedCluster] = useState(() => currentEnv?.cluster || currentEnv?.clusterId || 'all'); // 'all' | clusterId
+  const [selectedCluster, setSelectedCluster] = useState(() => currentEnv?.clusterId || currentEnv?.cluster || 'all'); // 'all' | clusterId
 
-  // Tự động đồng bộ bộ lọc khi người dùng chuyển Cụm K8s trên Header Top Navbar
+  // Tự động đồng bộ bộ lọc khi người dùng chuyển Cụm K8s trên Header Top Navbar (luôn ưu tiên UUID clusterId để tránh trùng tên cụm giữa các tổ chức)
   useEffect(() => {
-    if (currentEnv?.cluster && currentEnv.cluster !== selectedCluster) {
-      setSelectedCluster(currentEnv.cluster);
+    const nextCluster = currentEnv?.clusterId || currentEnv?.cluster;
+    if (nextCluster && nextCluster !== selectedCluster) {
+      setSelectedCluster(nextCluster);
       setSelectedService('all');
     }
   }, [currentEnv?.cluster, currentEnv?.clusterId]);
@@ -575,9 +576,14 @@ export const IncidentsPage = ({ onNavigate }) => {
     try {
       const activeOrgId = currentOrg?.id;
 
+      const resolvedClusterId =
+        selectedCluster === 'all'
+          ? undefined
+          : activeClusterForWorkloads || selectedCluster;
+
       const params = {
-        limit: 80,
-        cluster_id: selectedCluster === 'all' ? undefined : selectedCluster,
+        limit: 200,
+        cluster_id: resolvedClusterId,
         organization_id: activeOrgId,
         status: selectedStatus,
         severity: selectedSeverity,
@@ -599,7 +605,7 @@ export const IncidentsPage = ({ onNavigate }) => {
       if (!silent) setIsLoading(false);
       setIsRefreshing(false);
     }
-  }, [currentOrg?.id, selectedCluster, selectedStatus, selectedSeverity, searchQuery]);
+  }, [currentOrg?.id, selectedCluster, activeClusterForWorkloads, selectedStatus, selectedSeverity, searchQuery]);
 
   useEffect(() => {
     fetchIncidents(false);
@@ -884,7 +890,9 @@ export const IncidentsPage = ({ onNavigate }) => {
   const activeClusterLabel =
     selectedCluster === 'all'
       ? t('common.allClusters')
-      : availableClusters.find((c) => c.id === selectedCluster)?.name || selectedCluster;
+      : availableClusters.find((c) => c.id === selectedCluster || c.name === selectedCluster)?.name ||
+        (currentEnv?.clusterId === selectedCluster ? currentEnv?.cluster : null) ||
+        selectedCluster;
 
   const hasActiveFilters =
     selectedSeverity !== 'all' ||

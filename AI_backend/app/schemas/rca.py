@@ -310,6 +310,7 @@ class RCAResponse(BaseModel):
     missing_evidence: list[str] = Field(default_factory=list)
     related_risks: list[RelatedRiskItem] = Field(default_factory=list)
     symptoms: list[str] = Field(default_factory=list)
+    agent_outputs: dict[str, Any] | None = None
 
 
 class LLMRCAResult(BaseModel):

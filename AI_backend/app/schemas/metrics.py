@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 
@@ -23,3 +25,4 @@ class MetricsAnalysisResult(BaseModel):
     status: str
     findings: list[str]
     suspected_causes: list[str]
+    trend_slopes: dict[str, dict[str, Any]] = Field(default_factory=dict)

@@ -7,6 +7,7 @@ import BranchedPipelineSection, {
 } from './BranchedPipelineSection';
 import TelemetryHubChart from './TelemetryHubChart';
 import AIPipelineMobileVerticalFlow from './AIPipelineMobileVerticalFlow';
+import { buildAgentInspectorContent } from './agentInspectorBuilder';
 import {
   translateIncidentTitle,
   translateSeverity,
@@ -684,6 +685,13 @@ export const AIPipelineFlowCanvas = ({
   const isScaleDownIncidentActive = Boolean(
     isAgentConnected &&
       openServiceIncidentsCount > 0 &&
+      !latestIncCauseText.includes('crash') &&
+      !latestIncCauseText.includes('oom') &&
+      !latestIncCauseText.includes('bất ổn') &&
+      !latestIncCauseText.includes('unstable') &&
+      !latestIncCauseText.includes('5xx') &&
+      !latestIncCauseText.includes('bão hòa') &&
+      !latestIncCauseText.includes('overload') &&
       (latestIncCauseText.includes('underutilized') ||
         latestIncCauseText.includes('dư thừa') ||
         latestIncCauseText.includes('thu hẹp') ||
@@ -836,6 +844,11 @@ export const AIPipelineFlowCanvas = ({
       pendingPanRef.current = null;
     }
     setIsDragging(false);
+    if (didDragRef.current) {
+      setTimeout(() => {
+        didDragRef.current = false;
+      }, 60);
+    }
   };
 
   useEffect(() => {
@@ -1142,107 +1155,7 @@ export const AIPipelineFlowCanvas = ({
         },
       ];
 
-  // 2. Đường cong Bezier từ AI Hub sang Cột 3 (7 đường khi mở rộng, 1 đường gọn khi thu gọn)
-  const allRiskEvaluations = ACTION_OUTCOME_NODES.map((action) => ({
-    ...action,
-    riskInfo: riskProbabilities[action.riskKey] || { prob: 0, isTriggered: false, thresholdPercent: Math.round(action.threshold * 100), probPercent: '0%' },
-  }));
-  const triggeredRisksList = allRiskEvaluations.filter((r) => r.riskInfo.isTriggered);
-  const isScaleDownOnlyRisk =
-    triggeredRisksList.length === 1 && triggeredRisksList[0].riskKey === 'SCALE_DOWN_CANDIDATE';
-  const incCauseRawStr = String(
-    latestIncident?.cause || latestIncident?.root_cause || latestIncident?.title || ''
-  ).toLowerCase();
-  const isScaleDownIncident =
-    incCauseRawStr.includes('underutilized') ||
-    incCauseRawStr.includes('dư thừa') ||
-    incCauseRawStr.includes('thu hẹp') ||
-    incCauseRawStr.includes('scale_down') ||
-    incCauseRawStr.includes('scale down');
-  const isScaleDownOptimization = isAgentConnected && (isScaleDownOnlyRisk || isScaleDownIncident);
-
-  const topRiskEval = [...allRiskEvaluations].sort((a, b) => {
-    if (a.riskInfo.isTriggered !== b.riskInfo.isTriggered) return a.riskInfo.isTriggered ? -1 : 1;
-    return (b.riskInfo.prob || 0) - (a.riskInfo.prob || 0);
-  })[0];
-
-  const outputEdges = isRisksExpanded
-    ? ACTION_OUTCOME_NODES.map((action, idx) => {
-        const rightNodeY = RIGHT_Y_START + idx * (RIGHT_H + RIGHT_GAP);
-        const endPort = { x: RIGHT_X, y: rightNodeY + RIGHT_H / 2 };
-        const c1x = CENTER_OUT_PORT.x + (endPort.x - CENTER_OUT_PORT.x) * 0.48;
-        const c2x = CENTER_OUT_PORT.x + (endPort.x - CENTER_OUT_PORT.x) * 0.52;
-        const pathD = `M ${CENTER_OUT_PORT.x} ${CENTER_OUT_PORT.y} C ${c1x} ${CENTER_OUT_PORT.y}, ${c2x} ${endPort.y}, ${endPort.x} ${endPort.y}`;
-        const riskInfo = riskProbabilities[action.riskKey] || { prob: 0, isTriggered: false };
-        const isOptNode = action.riskKey === 'SCALE_DOWN_CANDIDATE';
-
-        return {
-          id: `edge-out-${action.id}`,
-          pathD,
-          startPort: CENTER_OUT_PORT,
-          endPort,
-          color: riskInfo.isTriggered ? (isOptNode ? '#0284C7' : '#EF4444') : '#10B981',
-          isTriggered: riskInfo.isTriggered,
-          riskProb: riskInfo.prob,
-        };
-      })
-    : [
-        {
-          id: 'edge-out-summary',
-          pathD: `M ${CENTER_OUT_PORT.x} ${CENTER_OUT_PORT.y} L ${RIGHT_X} ${MAIN_MID_Y}`,
-          startPort: CENTER_OUT_PORT,
-          endPort: { x: RIGHT_X, y: MAIN_MID_Y },
-          color: triggeredRisksList.length > 0 ? (isScaleDownOnlyRisk ? '#0284C7' : '#EF4444') : '#10B981',
-          isTriggered: isAgentConnected && triggeredRisksList.length > 0,
-          riskProb: topRiskEval?.riskInfo?.prob || 0,
-        },
-      ];
-
-  const isPredictionHealthy =
-    !prediction ||
-    prediction?.status === 'HEALTHY' ||
-    prediction?.prediction_type === 'NORMAL' ||
-    prediction?.primary_risk === 'NORMAL';
-
-  const maxHeadProb = useMemo(
-    () => Math.max(...Object.values(riskProbabilities).map((r) => Number(r?.prob || 0)), 0),
-    [riskProbabilities]
-  );
-
-  const rawRiskScore =
-    isAgentConnected && (Boolean(prediction) || isScaleDownOptimization)
-      ? Math.max(
-          !isPredictionHealthy ? parseFloat(prediction?.risk_score || 0) : 0,
-          isScaleDownOptimization ? (riskProbabilities?.SCALE_DOWN_CANDIDATE?.prob || 0) : 0,
-          maxHeadProb
-        )
-      : 0;
-  const hasAnyTriggeredRisk = isAgentConnected && !isPredictionHealthy && triggeredRisksList.length > 0;
-  const isRiskDetected =
-    isAgentConnected &&
-    !isPredictionHealthy &&
-    (prediction?.status === 'RISK_DETECTED' || rawRiskScore >= 0.7 || hasAnyTriggeredRisk) &&
-    !isBenignDbCacheState;
-
-  // Trạng thái kích hoạt thực tế cho các giai đoạn sau AI (khi mất kết nối Agent -> toàn bộ tắt hiệu ứng về trạng thái nghỉ)
-  const latestRecommendation = isAgentConnected ? (pipelineContext?.latestRecommendation || null) : null;
-  const latestAutoAction = isAgentConnected ? (pipelineContext?.latestAutoAction || null) : null;
-  const latestHitlApproval = isAgentConnected ? (pipelineContext?.latestHitlApproval || null) : null;
-  const pendingApprovalsCount = isAgentConnected ? (pipelineContext?.pendingServiceApprovalsCount || 0) : 0;
-  const isCircuitBreakerTripped = isAgentConnected && Boolean(pipelineContext?.isCircuitBreakerTripped);
-  const actionTimeline = isAgentConnected && Array.isArray(pipelineContext?.actionTimeline) ? pipelineContext.actionTimeline : [];
-  const recoveryStats = isAgentConnected && pipelineContext?.recoveryStats
-    ? pipelineContext.recoveryStats
-    : {
-        totalActions: 0,
-        succeededCount: 0,
-        failedCount: 0,
-        verifyingCount: 0,
-        runningCount: 0,
-        successRate: null,
-        latestCompletedAction: null,
-      };
-
+  // Đánh giá 6 Luật Ngưỡng Tĩnh & K8s Reactive trước để làm rào chắn cho trạng thái Tối ưu hóa (Scale Down)
   const liveCpuVal = parseFloat(liveMetrics.cpu?.latest) || 0;
   const liveRamVal = parseFloat(liveMetrics.ram?.latest) || 0;
   const liveDiskVal = parseFloat(liveMetrics.disk?.latest) || 0;
@@ -1328,6 +1241,125 @@ export const AIPipelineFlowCanvas = ({
   ];
   const triggeredRuleCount = ruleEngineChecks.filter((r) => r.triggered).length;
   const isRuleEngineTriggered = triggeredRuleCount > 0;
+
+  // 2. Đường cong Bezier từ AI Hub sang Cột 3 (7 đường khi mở rộng, 1 đường gọn khi thu gọn)
+  const allRiskEvaluations = ACTION_OUTCOME_NODES.map((action) => ({
+    ...action,
+    riskInfo: riskProbabilities[action.riskKey] || { prob: 0, isTriggered: false, thresholdPercent: Math.round(action.threshold * 100), probPercent: '0%' },
+  }));
+  const triggeredRisksList = allRiskEvaluations.filter((r) => r.riskInfo.isTriggered);
+  const isScaleDownOnlyRisk =
+    triggeredRisksList.length === 1 && triggeredRisksList[0].riskKey === 'SCALE_DOWN_CANDIDATE';
+  const incCauseRawStr = String(
+    latestIncident?.cause || latestIncident?.root_cause || latestIncident?.title || ''
+  ).toLowerCase();
+  const hasRealFailureInCauseText =
+    incCauseRawStr.includes('crash') ||
+    incCauseRawStr.includes('oom') ||
+    incCauseRawStr.includes('bất ổn') ||
+    incCauseRawStr.includes('unstable') ||
+    incCauseRawStr.includes('5xx') ||
+    incCauseRawStr.includes('bão hòa') ||
+    incCauseRawStr.includes('overload') ||
+    incCauseRawStr.includes('imagepull') ||
+    incCauseRawStr.includes('errimagepull') ||
+    incCauseRawStr.includes('scheduling');
+  const isScaleDownIncident =
+    !hasRealFailureInCauseText &&
+    (incCauseRawStr.includes('underutilized') ||
+      incCauseRawStr.includes('dư thừa') ||
+      incCauseRawStr.includes('thu hẹp') ||
+      incCauseRawStr.includes('scale_down') ||
+      incCauseRawStr.includes('scale down'));
+  const hasActiveNonOptFailureIncident = Boolean(openServiceIncidentsCount > 0 && !isScaleDownIncident);
+  const isScaleDownOptimization = Boolean(
+    isAgentConnected &&
+      !isRuleEngineTriggered &&
+      !hasActiveNonOptFailureIncident &&
+      (isScaleDownOnlyRisk || isScaleDownIncident)
+  );
+
+  const topRiskEval = [...allRiskEvaluations].sort((a, b) => {
+    if (a.riskInfo.isTriggered !== b.riskInfo.isTriggered) return a.riskInfo.isTriggered ? -1 : 1;
+    return (b.riskInfo.prob || 0) - (a.riskInfo.prob || 0);
+  })[0];
+
+  const outputEdges = isRisksExpanded
+    ? ACTION_OUTCOME_NODES.map((action, idx) => {
+        const rightNodeY = RIGHT_Y_START + idx * (RIGHT_H + RIGHT_GAP);
+        const endPort = { x: RIGHT_X, y: rightNodeY + RIGHT_H / 2 };
+        const c1x = CENTER_OUT_PORT.x + (endPort.x - CENTER_OUT_PORT.x) * 0.48;
+        const c2x = CENTER_OUT_PORT.x + (endPort.x - CENTER_OUT_PORT.x) * 0.52;
+        const pathD = `M ${CENTER_OUT_PORT.x} ${CENTER_OUT_PORT.y} C ${c1x} ${CENTER_OUT_PORT.y}, ${c2x} ${endPort.y}, ${endPort.x} ${endPort.y}`;
+        const riskInfo = riskProbabilities[action.riskKey] || { prob: 0, isTriggered: false };
+        const isOptNode = action.riskKey === 'SCALE_DOWN_CANDIDATE';
+
+        return {
+          id: `edge-out-${action.id}`,
+          pathD,
+          startPort: CENTER_OUT_PORT,
+          endPort,
+          color: riskInfo.isTriggered ? (isOptNode ? '#0284C7' : '#EF4444') : '#10B981',
+          isTriggered: riskInfo.isTriggered,
+          riskProb: riskInfo.prob,
+        };
+      })
+    : [
+        {
+          id: 'edge-out-summary',
+          pathD: `M ${CENTER_OUT_PORT.x} ${CENTER_OUT_PORT.y} L ${RIGHT_X} ${MAIN_MID_Y}`,
+          startPort: CENTER_OUT_PORT,
+          endPort: { x: RIGHT_X, y: MAIN_MID_Y },
+          color: triggeredRisksList.length > 0 ? (isScaleDownOptimization ? '#0284C7' : '#EF4444') : '#10B981',
+          isTriggered: isAgentConnected && triggeredRisksList.length > 0,
+          riskProb: topRiskEval?.riskInfo?.prob || 0,
+        },
+      ];
+
+  const isPredictionHealthy =
+    !prediction ||
+    prediction?.status === 'HEALTHY' ||
+    prediction?.prediction_type === 'NORMAL' ||
+    prediction?.primary_risk === 'NORMAL';
+
+  const maxHeadProb = useMemo(
+    () => Math.max(...Object.values(riskProbabilities).map((r) => Number(r?.prob || 0)), 0),
+    [riskProbabilities]
+  );
+
+  const rawRiskScore =
+    isAgentConnected && (Boolean(prediction) || isScaleDownOptimization)
+      ? Math.max(
+          !isPredictionHealthy ? parseFloat(prediction?.risk_score || 0) : 0,
+          isScaleDownOptimization ? (riskProbabilities?.SCALE_DOWN_CANDIDATE?.prob || 0) : 0,
+          maxHeadProb
+        )
+      : 0;
+  const hasAnyTriggeredRisk = isAgentConnected && !isPredictionHealthy && triggeredRisksList.length > 0;
+  const isRiskDetected =
+    isAgentConnected &&
+    !isPredictionHealthy &&
+    (prediction?.status === 'RISK_DETECTED' || rawRiskScore >= 0.7 || hasAnyTriggeredRisk) &&
+    !isBenignDbCacheState;
+
+  // Trạng thái kích hoạt thực tế cho các giai đoạn sau AI (khi mất kết nối Agent -> toàn bộ tắt hiệu ứng về trạng thái nghỉ)
+  const latestRecommendation = isAgentConnected ? (pipelineContext?.latestRecommendation || null) : null;
+  const latestAutoAction = isAgentConnected ? (pipelineContext?.latestAutoAction || null) : null;
+  const latestHitlApproval = isAgentConnected ? (pipelineContext?.latestHitlApproval || null) : null;
+  const pendingApprovalsCount = isAgentConnected ? (pipelineContext?.pendingServiceApprovalsCount || 0) : 0;
+  const isCircuitBreakerTripped = isAgentConnected && Boolean(pipelineContext?.isCircuitBreakerTripped);
+  const actionTimeline = isAgentConnected && Array.isArray(pipelineContext?.actionTimeline) ? pipelineContext.actionTimeline : [];
+  const recoveryStats = isAgentConnected && pipelineContext?.recoveryStats
+    ? pipelineContext.recoveryStats
+    : {
+        totalActions: 0,
+        succeededCount: 0,
+        failedCount: 0,
+        verifyingCount: 0,
+        runningCount: 0,
+        successRate: null,
+        latestCompletedAction: null,
+      };
 
   const isLiveTelemetryClean = Boolean(
     isAgentConnected &&
@@ -1425,7 +1457,7 @@ export const AIPipelineFlowCanvas = ({
           id: 'edge-rca-in-summary',
           pathD: `M ${RIGHT_X + RIGHT_W} ${MAIN_MID_Y} L ${RCA_IN_PORT.x} ${RCA_IN_PORT.y}`,
           isTriggered: isAgentConnected && triggeredRisksList.length > 0,
-          color: triggeredRisksList.length > 0 ? (isScaleDownOnlyRisk ? '#0284C7' : '#EF4444') : '#CBD5E1',
+          color: triggeredRisksList.length > 0 ? (isScaleDownOptimization ? '#0284C7' : '#EF4444') : '#CBD5E1',
         },
       ];
 
@@ -1853,6 +1885,28 @@ export const AIPipelineFlowCanvas = ({
       };
     }
 
+    if (id.startsWith('agent:')) {
+      return buildAgentInspectorContent(id, {
+        selectedService,
+        isAgentConnected,
+        liveMetrics,
+        effectiveTimesteps,
+        podCount,
+        pipelineContext,
+        latestIncident,
+        lastResolvedIncident,
+        latestRecommendation,
+        openServiceIncidentsCount,
+        isCircuitBreakerTripped,
+        isBenignDbCacheState,
+        isRcaActive,
+        t,
+        localizedIncidentTitle,
+        translateActionToVi,
+        localizedSeverity,
+      });
+    }
+
     if (id === 'stage:policy') {
       const pMeta = pipelineContext?.policyMeta || {};
       const thresholdRangeText =
@@ -2144,10 +2198,6 @@ export const AIPipelineFlowCanvas = ({
     return null;
   };
 
-  const activeInspector = pinnedInspector || hoveredInspector;
-  const activeInspectorData = activeInspector ? getInspectorContent(activeInspector.id) : null;
-  const isInspectorPinned = Boolean(pinnedInspector);
-
   // Chuẩn bị danh sách 12 bước thời gian: khi mất kết nối Agent / Cụm trả toàn bộ bằng 0 (không vẽ sóng giả!)
   const effectiveTimesteps = useMemo(() => {
     if (!isAgentConnected) {
@@ -2196,6 +2246,10 @@ export const AIPipelineFlowCanvas = ({
   const totalStepsCount = effectiveTimesteps.length || 12;
   const activeSweepIdx = (totalStepsCount - 1) - Math.min(Math.max((currentActiveStep || 1) - 1, 0), totalStepsCount - 1);
   const currentStepLabel = effectiveTimesteps[activeSweepIdx]?.stepLabel || `T${activeSweepIdx + 1}`;
+
+  const activeInspector = pinnedInspector || hoveredInspector;
+  const activeInspectorData = activeInspector ? getInspectorContent(activeInspector.id) : null;
+  const isInspectorPinned = Boolean(pinnedInspector);
 
   const handleSelectMetricKey = useCallback((nextKey) => {
     didDragRef.current = false;
@@ -2344,6 +2398,7 @@ export const AIPipelineFlowCanvas = ({
   return (
     <div
       ref={containerRef}
+      data-testid="ai-pipeline-desktop-canvas"
       style={{
         position: 'relative',
         width: '100%',
@@ -3658,6 +3713,8 @@ export const AIPipelineFlowCanvas = ({
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
                   {[
                     {
+                      key: 'metrics',
+                      inspectorId: 'agent:metrics',
                       label: 'Metrics Agent',
                       sub: isAgentConnected
                         ? pipelineContext?.rcaAgentsSummary?.metricsSub || t('pipeline.canvas.rcaCard.stepsActual', { count: timesteps.length || 0 })
@@ -3667,6 +3724,8 @@ export const AIPipelineFlowCanvas = ({
                       bg: '#EFF6FF',
                     },
                     {
+                      key: 'log',
+                      inspectorId: 'agent:log',
                       label: 'Log Agent',
                       sub: isAgentConnected
                         ? pipelineContext?.rcaAgentsSummary?.logSub || t('pipeline.canvas.rcaCard.monitoring')
@@ -3676,6 +3735,8 @@ export const AIPipelineFlowCanvas = ({
                       bg: '#FFFBEB',
                     },
                     {
+                      key: 'k8s_event',
+                      inspectorId: 'agent:k8s_event',
                       label: 'K8s Event Agent',
                       sub: isAgentConnected
                         ? pipelineContext?.rcaAgentsSummary?.k8sEventSub || t('pipeline.canvas.rcaCard.podStable')
@@ -3685,6 +3746,8 @@ export const AIPipelineFlowCanvas = ({
                       bg: '#ECFDF5',
                     },
                     {
+                      key: 'history',
+                      inspectorId: 'agent:history',
                       label: 'History Agent',
                       sub: isAgentConnected
                         ? pipelineContext?.rcaAgentsSummary?.historySub || t('pipeline.canvas.rcaCard.serviceHist', { count: pipelineContext?.totalServiceIncidentsCount ?? 0 })
@@ -3695,17 +3758,41 @@ export const AIPipelineFlowCanvas = ({
                     },
                   ].map((ag) => {
                     const AgIcon = ag.icon;
+                    const isAgSelected = activeInspector?.id === ag.inspectorId;
                     return (
                       <div
                         key={ag.label}
+                        data-testid={`agent-card-${ag.key}`}
+                        data-inspector-trigger="true"
+                        role="button"
+                        tabIndex={0}
+                        onMouseDown={(e) => {
+                          e.stopPropagation();
+                          didDragRef.current = false;
+                        }}
+                        onMouseEnter={(e) => {
+                          e.stopPropagation();
+                          handleInspectorHover(e, ag.inspectorId);
+                        }}
+                        onMouseLeave={() => handleInspectorLeave(ag.inspectorId)}
+                        onClick={(e) => handleInspectorClick(e, ag.inspectorId)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            handleInspectorClick(e, ag.inspectorId);
+                          }
+                        }}
                         style={{
                           padding: '6px 7px',
                           borderRadius: '8px',
                           backgroundColor: ag.bg,
-                          border: `1px solid ${ag.color}26`,
+                          border: `1.5px solid ${isAgSelected ? ag.color : `${ag.color}26`}`,
+                          boxShadow: isAgSelected ? `0 4px 10px ${ag.color}26` : 'none',
                           display: 'flex',
                           alignItems: 'center',
                           gap: '6px',
+                          cursor: 'pointer',
+                          transition: 'border-color 0.15s ease, box-shadow 0.15s ease',
                         }}
                       >
                         <AgIcon size={13} color={ag.color} style={{ flexShrink: 0 }} />
@@ -3724,14 +3811,37 @@ export const AIPipelineFlowCanvas = ({
 
                 {/* Khối Kết luận Root Cause thực tế */}
                 <div
+                  data-testid="agent-card-rca"
+                  data-inspector-trigger="true"
+                  role="button"
+                  tabIndex={0}
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    didDragRef.current = false;
+                  }}
+                  onMouseEnter={(e) => {
+                    e.stopPropagation();
+                    handleInspectorHover(e, 'agent:rca');
+                  }}
+                  onMouseLeave={() => handleInspectorLeave('agent:rca')}
+                  onClick={(e) => handleInspectorClick(e, 'agent:rca')}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handleInspectorClick(e, 'agent:rca');
+                    }
+                  }}
                   style={{
                     padding: '8px 10px',
                     borderRadius: '9px',
                     backgroundColor: isScaleDownOptimization ? '#F0F9FF' : openServiceIncidentsCount > 0 ? (isPipelineCalmCooldown ? '#FFFBEB' : '#FEF2F2') : '#F0FDF4',
-                    border: `1px solid ${isScaleDownOptimization ? '#BAE6FD' : openServiceIncidentsCount > 0 ? (isPipelineCalmCooldown ? '#FDE68A' : '#FECACA') : '#BBF7D0'}`,
+                    border: `1.5px solid ${activeInspector?.id === 'agent:rca' ? '#7C3AED' : (isScaleDownOptimization ? '#BAE6FD' : openServiceIncidentsCount > 0 ? (isPipelineCalmCooldown ? '#FDE68A' : '#FECACA') : '#BBF7D0')}`,
+                    boxShadow: activeInspector?.id === 'agent:rca' ? '0 4px 12px rgba(124, 58, 237, 0.18)' : 'none',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: '4px',
+                    cursor: 'pointer',
+                    transition: 'border-color 0.15s ease, box-shadow 0.15s ease',
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -3824,15 +3934,38 @@ export const AIPipelineFlowCanvas = ({
 
                 {/* Khối Đề xuất Hành động từ RecommendationAgent */}
                 <div
+                  data-testid="agent-card-recommendation"
+                  data-inspector-trigger="true"
+                  role="button"
+                  tabIndex={0}
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    didDragRef.current = false;
+                  }}
+                  onMouseEnter={(e) => {
+                    e.stopPropagation();
+                    handleInspectorHover(e, 'agent:recommendation');
+                  }}
+                  onMouseLeave={() => handleInspectorLeave('agent:recommendation')}
+                  onClick={(e) => handleInspectorClick(e, 'agent:recommendation')}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handleInspectorClick(e, 'agent:recommendation');
+                    }
+                  }}
                   style={{
                     padding: '7px 10px',
                     borderRadius: '9px',
                     backgroundColor: openServiceIncidentsCount > 0 ? (isPipelineCalmCooldown ? '#F8FAFC' : '#F5F3FF') : '#F0FDF4',
-                    border: `1px solid ${openServiceIncidentsCount > 0 ? (isPipelineCalmCooldown ? '#CBD5E1' : '#DDD6FE') : '#BBF7D0'}`,
+                    border: `1.5px solid ${activeInspector?.id === 'agent:recommendation' ? '#0891B2' : (openServiceIncidentsCount > 0 ? (isPipelineCalmCooldown ? '#CBD5E1' : '#DDD6FE') : '#BBF7D0')}`,
+                    boxShadow: activeInspector?.id === 'agent:recommendation' ? '0 4px 12px rgba(8, 145, 178, 0.18)' : 'none',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     gap: '6px',
+                    cursor: 'pointer',
+                    transition: 'border-color 0.15s ease, box-shadow 0.15s ease',
                   }}
                 >
                   <div style={{ minWidth: 0 }}>
@@ -5019,6 +5152,13 @@ export const AIPipelineFlowCanvas = ({
               onSelectSimulatedCause={handleSelectD2SimulatedCause}
               verifyOutcomeMode={d2VerifyOutcome}
               onChangeVerifyOutcome={handleChangeD2VerifyOutcome}
+              activeInspectorId={activeInspector?.id || null}
+              onInspectAgent={(e, id) => {
+                didDragRef.current = false;
+                handleInspectorClick(e, id);
+              }}
+              onHoverAgent={handleInspectorHover}
+              onLeaveAgent={handleInspectorLeave}
             />
         )}
       </div>

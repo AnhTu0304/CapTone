@@ -118,6 +118,7 @@ export interface AiBackendRCAResponse {
   cluster_id?: string | null;
   incident_id?: string | null;
   request_id?: string | null;
+  agent_outputs?: Record<string, any> | null;
 }
 
 export interface RCAResult {
@@ -1321,9 +1322,17 @@ export class AiService {
       }
 
       // 3. Delegate incident creation to IncidentModel (with strict 24h per-service deduplication & occurrence counter)
+      // Do not allow an optimization-only GRU signal (SCALE_DOWN_CANDIDATE) to mask a concrete failure root cause
+      // discovered by Multi-Agent RCA (e.g., CrashLoopBackOff when CPU drops near 0%).
+      const rcaCauseIncidentType = CAUSE_TO_INCIDENT_TYPE[aiResponse.root_cause.cause];
+      const isScaleDownMaskedFailure =
+        input.risk_type === 'SCALE_DOWN_CANDIDATE' &&
+        Boolean(rcaCauseIncidentType) &&
+        rcaCauseIncidentType !== 'SCALE_DOWN_CANDIDATE' &&
+        rcaCauseIncidentType !== 'UNKNOWN';
       const incidentType =
-        input.risk_type ||
-        CAUSE_TO_INCIDENT_TYPE[aiResponse.root_cause.cause] ||
+        (isScaleDownMaskedFailure ? rcaCauseIncidentType : input.risk_type) ||
+        rcaCauseIncidentType ||
         aiResponse.root_cause.cause ||
         'AI_ALERT';
       const incidentTitle = buildSpecificIncidentTitle(

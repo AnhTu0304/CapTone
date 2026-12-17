@@ -87,6 +87,49 @@ describe('IncidentModel Honesty Queries', () => {
         );
       }
     });
+
+    test('Unit: IncidentModel.findMany scopes cluster name lookup by organization_id when multiple orgs share a cluster name', async (t) => {
+      const queries: Array<{ sql: string; params: any[] }> = [];
+
+      t.mock.method(pool, 'query', async (sql: string, params?: any[]) => {
+        queries.push({ sql, params: params || [] });
+        if (sql.includes('FROM clusters c')) {
+          return {
+            rows: [
+              {
+                id: '4cc5657c-2f4a-433f-a30c-b5751918dc25',
+                name: 'test',
+                cluster_uid: 'cluster-mxdm7k3z',
+              },
+            ],
+          };
+        }
+        if (/^\s*select\s+count\(\*\)\s+from\s+incidents/i.test(sql)) {
+          return { rows: [{ count: '1' }] };
+        }
+        if (/UPDATE\s+healing_actions/i.test(sql)) {
+          return { rows: [] };
+        }
+        return {
+          rows: [{ id: 'inc-org-b', cluster_id: '4cc5657c-2f4a-433f-a30c-b5751918dc25', cluster_name: 'test' }],
+        };
+      });
+
+      const res = await IncidentModel.findMany({
+        organization_id: '62fe9bb0-bcb1-4045-acb0-5a1fecdaa0e0',
+        cluster_id: 'test',
+        limit: 50,
+      });
+
+      assert.strictEqual(res.total, 1);
+      const clusterLookup = queries.find((q) => q.sql.includes('FROM clusters c'));
+      assert.ok(clusterLookup, 'Expected org-scoped clusters lookup query');
+      assert.ok(
+        clusterLookup!.sql.includes('e.organization_id = $2'),
+        'Cluster name lookup must filter by organization_id to avoid cross-org duplicate name collision'
+      );
+      assert.deepStrictEqual(clusterLookup!.params, ['test', '62fe9bb0-bcb1-4045-acb0-5a1fecdaa0e0']);
+    });
   }
 
   after(async () => {

@@ -1739,11 +1739,13 @@ export const OverviewPage = () => {
         parsedAnalysis = rawAnalysisSrc;
       }
     }
-    const evidenceItems = [
+    const rawEvidenceItems = [
       ...(Array.isArray(parsedAnalysis?.evidence_for) ? parsedAnalysis.evidence_for : []),
       ...(Array.isArray(parsedAnalysis?.symptoms) ? parsedAnalysis.symptoms : []),
       ...(Array.isArray(parsedAnalysis?.evidence) ? parsedAnalysis.evidence : []),
-    ].map((e) => (typeof e === 'string' ? e : JSON.stringify(e)).toLowerCase());
+    ].map((e) => (typeof e === 'string' ? e : JSON.stringify(e)));
+    const evidenceItems = rawEvidenceItems.map((s) => s.toLowerCase());
+    const uniqueRawEvidence = Array.from(new Set(rawEvidenceItems));
     const missingEv = Array.isArray(parsedAnalysis?.missing_evidence)
       ? parsedAnalysis.missing_evidence.map((m) => String(m).toLowerCase())
       : [];
@@ -1755,6 +1757,12 @@ export const OverviewPage = () => {
     const similarIdsArr = Array.isArray(parsedAnalysis?.similar_incident_ids)
       ? parsedAnalysis.similar_incident_ids
       : [];
+    const logEvidenceItems = uniqueRawEvidence.filter((s) =>
+      /log|error|warn|exception|stacktrace|5xx|timeout|refused|oomkilled/i.test(s)
+    );
+    const k8sEventEvidenceItems = uniqueRawEvidence.filter((s) =>
+      /oom|backoff|crashloop|evict|unhealthy|probe|restart|kube|event|node/i.test(s)
+    );
     const logEvidenceCount = evidenceItems.filter((s) =>
       /log|error|warn|exception|stacktrace|5xx|timeout|refused/i.test(s)
     ).length;
@@ -1773,6 +1781,15 @@ export const OverviewPage = () => {
         : null;
     const evidenceStatus =
       parsedAnalysis?.evidence_status || parsedAnalysis?.root_cause?.evidence_status || null;
+    const recentServiceIncidents = serviceIncidents.slice(0, 10).map((inc) => ({
+      incident_id: inc.incident_id || inc.id,
+      title: inc.title,
+      root_cause: inc.root_cause || inc.predicted_root_cause || inc.confirmed_root_cause,
+      recommended_action: inc.recommended_action,
+      severity: inc.severity,
+      status: inc.status,
+      created_at: inc.created_at,
+    }));
 
     const rcaAgentsSummary = {
       metricsSub:
@@ -1800,6 +1817,13 @@ export const OverviewPage = () => {
       rcaConfidencePct,
       evidenceStatus,
       relatedRisksCount: relatedRisksArr.length,
+      agentOutputs: parsedAnalysis?.agent_outputs || null,
+      analysisResult: parsedAnalysis || null,
+      logEvidenceItems,
+      k8sEventEvidenceItems,
+      similarIncidentIds: similarIdsArr,
+      serviceIncidentCount: serviceIncidents.length,
+      recentServiceIncidents,
     };
 
     return {

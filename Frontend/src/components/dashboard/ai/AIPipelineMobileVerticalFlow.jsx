@@ -9,8 +9,10 @@ import {
   Layers,
   RefreshCw,
   Server,
+  X,
   Zap,
 } from 'lucide-react';
+import { buildAgentInspectorContent } from './agentInspectorBuilder';
 import {
   getBranchedActions,
   getBranchedContextAgents,
@@ -185,6 +187,165 @@ export const AIPipelineMobileVerticalFlow = ({
   const [showRisksAll, setShowRisksAll] = useState(false);
   const [showCausesAll, setShowCausesAll] = useState(false);
   const [showActionsAll, setShowActionsAll] = useState(false);
+  const [selectedMobileAgent, setSelectedMobileAgent] = useState(null);
+
+  const toggleMobileAgent = (agentId) => {
+    setSelectedMobileAgent((prev) => (prev === agentId ? null : agentId));
+  };
+
+  const selectedMobileAgentData = useMemo(() => {
+    if (!selectedMobileAgent) return null;
+    return buildAgentInspectorContent(selectedMobileAgent, {
+      selectedService,
+      isAgentConnected,
+      liveMetrics,
+      effectiveTimesteps,
+      podCount,
+      pipelineContext,
+      latestIncident,
+      lastResolvedIncident,
+      latestRecommendation,
+      openServiceIncidentsCount,
+      isCircuitBreakerTripped,
+      isBenignDbCacheState,
+      isRcaActive,
+      t,
+    });
+  }, [
+    selectedMobileAgent,
+    selectedService,
+    isAgentConnected,
+    liveMetrics,
+    effectiveTimesteps,
+    podCount,
+    pipelineContext,
+    latestIncident,
+    lastResolvedIncident,
+    latestRecommendation,
+    openServiceIncidentsCount,
+    isCircuitBreakerTripped,
+    isBenignDbCacheState,
+    isRcaActive,
+    t,
+  ]);
+
+  const renderMobileAgentDetailCard = (allowedKeys) => {
+    if (!selectedMobileAgentData || !allowedKeys.includes(selectedMobileAgent)) return null;
+    return (
+      <div
+        data-testid={`mv-agent-detail-${selectedMobileAgent}`}
+        style={{
+          marginTop: '4px',
+          borderRadius: '10px',
+          border: `1.5px solid ${selectedMobileAgentData.accent}`,
+          backgroundColor: '#FFFFFF',
+          overflow: 'hidden',
+        }}
+      >
+        <div
+          style={{
+            padding: '7px 10px',
+            backgroundColor: selectedMobileAgentData.bg,
+            borderBottom: '1px solid #E2E8F0',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '6px',
+          }}
+        >
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: '0.6rem', fontWeight: 800, color: selectedMobileAgentData.accent }}>
+              {selectedMobileAgentData.badge} • {selectedMobileAgentData.statusText}
+            </div>
+            <div style={{ fontSize: '0.75rem', fontWeight: 800, color: '#0F172A' }}>
+              {selectedMobileAgentData.title}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSelectedMobileAgent(null)}
+            aria-label="Close"
+            style={{
+              width: '22px',
+              height: '22px',
+              borderRadius: '6px',
+              border: '1px solid #CBD5E1',
+              backgroundColor: '#FFFFFF',
+              color: '#475569',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              cursor: 'pointer',
+              padding: 0,
+              flexShrink: 0,
+            }}
+          >
+            <X size={12} />
+          </button>
+        </div>
+        <div style={{ padding: '8px 10px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+          <div style={{ fontSize: '0.7rem', color: '#334155', lineHeight: 1.45 }}>
+            {selectedMobileAgentData.summary}
+          </div>
+          {Array.isArray(selectedMobileAgentData.rows) && selectedMobileAgentData.rows.length > 0 && (
+            <div
+              style={{
+                backgroundColor: '#F8FAFC',
+                border: '1px solid #E2E8F0',
+                borderRadius: '8px',
+                padding: '6px 8px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '4px',
+              }}
+            >
+              {selectedMobileAgentData.rows.map((row, idx) =>
+                row.isFullWidth ? (
+                  <div
+                    key={row.label || idx}
+                    style={{
+                      fontSize: '0.66rem',
+                      fontWeight: 700,
+                      color: '#334155',
+                      borderBottom: '1px dashed #CBD5E1',
+                      paddingBottom: '2px',
+                    }}
+                  >
+                    {row.label}
+                  </div>
+                ) : (
+                  <div
+                    key={row.label || idx}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      gap: '8px',
+                      fontSize: '0.67rem',
+                    }}
+                  >
+                    <span style={{ color: '#475569', fontWeight: 600 }}>{row.label}:</span>
+                    <span
+                      style={{
+                        color: row.highlight ? '#DC2626' : row.isRecovered ? '#059669' : '#0F172A',
+                        fontWeight: 700,
+                        textAlign: 'right',
+                        wordBreak: 'break-word',
+                      }}
+                    >
+                      {row.value}
+                      {row.subValue ? (
+                        <div style={{ fontSize: '0.6rem', color: '#64748B', fontWeight: 500 }}>{row.subValue}</div>
+                      ) : null}
+                    </span>
+                  </div>
+                )
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
 
   const isDiagram2 = showExtendedPipeline && activeDiagram === 'diagram2';
 
@@ -804,14 +965,20 @@ export const AIPipelineMobileVerticalFlow = ({
                   {branchedContextAgents.map((ag) => {
                     const IconC = ag.icon;
                     const active = brFlow?.activeAgents?.has(ag.id);
+                    const isPicked = selectedMobileAgent === ag.id;
                     return (
-                      <div
+                      <button
                         key={ag.id}
+                        type="button"
+                        data-testid={`mv-agent-${ag.id}`}
+                        onClick={() => toggleMobileAgent(ag.id)}
                         style={{
+                          textAlign: 'left',
                           padding: '8px',
                           borderRadius: '10px',
-                          border: active ? `1.5px solid ${ag.color}` : `1px solid ${ag.border}`,
-                          backgroundColor: active ? ag.bg : '#FAFAFA',
+                          border: isPicked ? `2px solid ${ag.color}` : active ? `1.5px solid ${ag.color}` : `1px solid ${ag.border}`,
+                          backgroundColor: active || isPicked ? ag.bg : '#FAFAFA',
+                          cursor: 'pointer',
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '0.73rem', fontWeight: 800, color: ag.color }}>
@@ -819,10 +986,11 @@ export const AIPipelineMobileVerticalFlow = ({
                           <span>{ag.name}</span>
                         </div>
                         <div style={{ fontSize: '0.65rem', color: '#475569', marginTop: '2px' }}>{ag.role}</div>
-                      </div>
+                      </button>
                     );
                   })}
                 </div>
+                {renderMobileAgentDetailCard(['metrics', 'log', 'k8s_event', 'history'])}
               </StageCard>
 
               <VerticalConnector active={brFlow?.isFlowActive} color="#7C3AED" label={t('pipeline.mobile.inferRootCauseConnector')} />
@@ -834,26 +1002,45 @@ export const AIPipelineMobileVerticalFlow = ({
                 badgeColor="#6D28D9"
                 borderColor={brFlow?.activeCauseObj ? '#7C3AED' : '#DDD6FE'}
                 statusBadge={
-                  <button
-                    type="button"
-                    onClick={() => setShowCausesAll((v) => !v)}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '3px',
-                      border: '1px solid #DDD6FE',
-                      backgroundColor: '#F5F3FF',
-                      color: '#6D28D9',
-                      borderRadius: '7px',
-                      padding: '3px 8px',
-                      fontSize: '0.68rem',
-                      fontWeight: 700,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <span>{showCausesAll ? t('pipeline.mobile.collapse16Causes') : t('pipeline.mobile.viewAll16Causes')}</span>
-                    {showCausesAll ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                  </button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                    <button
+                      type="button"
+                      data-testid="mv-agent-rca"
+                      onClick={() => toggleMobileAgent('rca')}
+                      style={{
+                        border: `1px solid ${selectedMobileAgent === 'rca' ? '#7C3AED' : '#DDD6FE'}`,
+                        backgroundColor: selectedMobileAgent === 'rca' ? '#EDE9FE' : '#FFFFFF',
+                        color: '#6D28D9',
+                        borderRadius: '7px',
+                        padding: '3px 7px',
+                        fontSize: '0.66rem',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Agent 5
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowCausesAll((v) => !v)}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '3px',
+                        border: '1px solid #DDD6FE',
+                        backgroundColor: '#F5F3FF',
+                        color: '#6D28D9',
+                        borderRadius: '7px',
+                        padding: '3px 8px',
+                        fontSize: '0.68rem',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <span>{showCausesAll ? t('pipeline.mobile.collapse16Causes') : t('pipeline.mobile.viewAll16Causes')}</span>
+                      {showCausesAll ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                    </button>
+                  </div>
                 }
               >
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '6px' }}>
@@ -881,6 +1068,7 @@ export const AIPipelineMobileVerticalFlow = ({
                     );
                   })}
                 </div>
+                {renderMobileAgentDetailCard(['rca'])}
               </StageCard>
             </>
           ) : (
@@ -907,27 +1095,49 @@ export const AIPipelineMobileVerticalFlow = ({
               }
             >
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '6px' }}>
-                {branchedContextAgents.map((ag) => (
-                  <div
-                    key={ag.id}
-                    style={{
-                      padding: '6px 8px',
-                      borderRadius: '8px',
-                      border: '1px solid #E2E8F0',
-                      backgroundColor: '#F8FAFC',
-                      fontSize: '0.7rem',
-                      fontWeight: 700,
-                      color: '#0F172A',
-                    }}
-                  >
-                    {ag.name} •{' '}
-                    <span style={{ color: isAgentConnected ? '#059669' : '#94A3B8' }}>
-                      {isAgentConnected ? t('pipeline.mobile.ready') : t('pipeline.mobile.offline')}
-                    </span>
-                  </div>
-                ))}
+                {branchedContextAgents.map((ag) => {
+                  const isPicked = selectedMobileAgent === ag.id;
+                  return (
+                    <button
+                      key={ag.id}
+                      type="button"
+                      data-testid={`mv-agent-${ag.id}`}
+                      onClick={() => toggleMobileAgent(ag.id)}
+                      style={{
+                        textAlign: 'left',
+                        padding: '6px 8px',
+                        borderRadius: '8px',
+                        border: isPicked ? `1.5px solid ${ag.color}` : '1px solid #E2E8F0',
+                        backgroundColor: isPicked ? ag.bg : '#F8FAFC',
+                        fontSize: '0.7rem',
+                        fontWeight: 700,
+                        color: '#0F172A',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {ag.name} •{' '}
+                      <span style={{ color: isAgentConnected ? '#059669' : '#94A3B8' }}>
+                        {isAgentConnected ? t('pipeline.mobile.ready') : t('pipeline.mobile.offline')}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
-              <div style={{ backgroundColor: '#ECFDF5', border: '1px solid #A7F3D0', borderRadius: '9px', padding: '8px', fontSize: '0.73rem', color: '#065F46' }}>
+              <button
+                type="button"
+                data-testid="mv-agent-rca"
+                onClick={() => toggleMobileAgent('rca')}
+                style={{
+                  textAlign: 'left',
+                  backgroundColor: '#ECFDF5',
+                  border: selectedMobileAgent === 'rca' ? '1.5px solid #7C3AED' : '1px solid #A7F3D0',
+                  borderRadius: '9px',
+                  padding: '8px',
+                  fontSize: '0.73rem',
+                  color: '#065F46',
+                  cursor: 'pointer',
+                }}
+              >
                 <strong>{t('pipeline.mobile.rcaConclusion')}</strong>{' '}
                 {latestIncident
                   ? latestIncident.cause || latestIncident.root_cause || latestIncident.title
@@ -935,7 +1145,27 @@ export const AIPipelineMobileVerticalFlow = ({
                     ? t('pipeline.mobile.latestHandled', { title: lastResolvedIncident.title || lastResolvedIncident.cause || t('pipeline.mobile.completed') })
                     : t('pipeline.mobile.optimalSla')}
                 {rcaAgents?.rcaConfidencePct ? ` (${rcaAgents.rcaConfidencePct}%)` : ''}
-              </div>
+              </button>
+              <button
+                type="button"
+                data-testid="mv-agent-recommendation"
+                onClick={() => toggleMobileAgent('recommendation')}
+                style={{
+                  textAlign: 'left',
+                  backgroundColor: '#F5F3FF',
+                  border: selectedMobileAgent === 'recommendation' ? '1.5px solid #0891B2' : '1px solid #DDD6FE',
+                  borderRadius: '9px',
+                  padding: '8px',
+                  fontSize: '0.72rem',
+                  color: '#4C1D95',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                {t('pipeline.canvas.rcaCard.aiRecHeader')}:{' '}
+                {(latestRecommendation?.action || latestRecommendation?.recommendation) || t('pipeline.canvas.rcaCard.normalNoAction')}
+              </button>
+              {renderMobileAgentDetailCard(['metrics', 'log', 'k8s_event', 'history', 'rca', 'recommendation'])}
               <ActionLinkButton label={t('pipeline.mobile.openIncidentsRcaBtn')} path="/dashboard/incidents" color="#6D28D9" onNavigate={onNavigate} />
             </StageCard>
           )}
@@ -950,9 +1180,30 @@ export const AIPipelineMobileVerticalFlow = ({
             badgeColor="#B45309"
             borderColor="#FCD34D"
             statusBadge={
-              <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#B45309', fontFamily: 'var(--font-mono)' }}>
-                {t('pipeline.mobile.activePoliciesCount', { count: activePoliciesCount })}
-              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                {isDiagram2 && (
+                  <button
+                    type="button"
+                    data-testid="mv-agent-recommendation"
+                    onClick={() => toggleMobileAgent('recommendation')}
+                    style={{
+                      border: `1px solid ${selectedMobileAgent === 'recommendation' ? '#0891B2' : '#FDE68A'}`,
+                      backgroundColor: selectedMobileAgent === 'recommendation' ? '#ECFEFF' : '#FFFFFF',
+                      color: '#0891B2',
+                      borderRadius: '7px',
+                      padding: '2px 7px',
+                      fontSize: '0.66rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Agent 6
+                  </button>
+                )}
+                <span style={{ fontSize: '0.68rem', fontWeight: 800, color: '#B45309', fontFamily: 'var(--font-mono)' }}>
+                  {t('pipeline.mobile.activePoliciesCount', { count: activePoliciesCount })}
+                </span>
+              </div>
             }
           >
             <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '0.74rem', color: '#334155' }}>
@@ -964,6 +1215,7 @@ export const AIPipelineMobileVerticalFlow = ({
                 </div>
               )}
             </div>
+            {isDiagram2 && renderMobileAgentDetailCard(['recommendation'])}
             <ActionLinkButton label={t('pipeline.mobile.autoPoliciesBtn')} path="/dashboard/self-healing/policies" color="#D97706" onNavigate={onNavigate} />
           </StageCard>
 

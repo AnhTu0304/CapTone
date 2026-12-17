@@ -909,7 +909,7 @@ export const PredictionsPage = () => {
 
 
 
-    const clusterParam = currentEnv?.cluster || currentEnv?.clusterId || currentEnv?.id;
+    const clusterParam = currentEnv?.clusterId || currentEnv?.id || currentEnv?.cluster;
 
     aiService.getPredictionStats({
 
@@ -1055,7 +1055,7 @@ export const PredictionsPage = () => {
 
     try {
 
-      const clusterParam = currentEnv?.cluster || currentEnv?.clusterId || currentEnv?.id;
+      const clusterParam = currentEnv?.clusterId || currentEnv?.id || currentEnv?.cluster;
 
       const orgParam = currentOrg?.id;
 
@@ -1185,7 +1185,7 @@ export const PredictionsPage = () => {
 
     try {
 
-      const clusterParam = currentEnv?.cluster || currentEnv?.clusterId || currentEnv?.id;
+      const clusterParam = currentEnv?.clusterId || currentEnv?.id || currentEnv?.cluster;
 
       const orgParam = currentOrg?.id;
 
@@ -1389,7 +1389,7 @@ export const PredictionsPage = () => {
 
     }
 
-    const clusterParam = currentEnv?.cluster || currentEnv?.clusterId || currentEnv?.id;
+    const clusterParam = currentEnv?.clusterId || currentEnv?.id || currentEnv?.cluster;
 
     const targetService =
 
@@ -2009,7 +2009,7 @@ export const PredictionsPage = () => {
 
       // Tải lại danh sách khuyến nghị & danh sách healing_actions
 
-      const clusterParam = currentEnv?.cluster || currentEnv?.clusterId || currentEnv?.id;
+      const clusterParam = currentEnv?.clusterId || currentEnv?.id || currentEnv?.cluster;
 
       const orgParam = currentOrg?.id;
 
@@ -2053,7 +2053,7 @@ export const PredictionsPage = () => {
       const recId = e.detail?.req?.recommendationId;
       const target = e.detail?.req?.targetName;
       if (recId) setAppliedActions((prev) => [...prev, recId]);
-      const clusterParam = currentEnv?.cluster || currentEnv?.clusterId || currentEnv?.id;
+      const clusterParam = currentEnv?.clusterId || currentEnv?.id || currentEnv?.cluster;
       const orgParam = currentOrg?.id;
       aiService.getRecommendations({ limit: 50, cluster_id: clusterParam, organization_id: orgParam }).then((recs) => {
         if (Array.isArray(recs)) setRecommendations(recs);

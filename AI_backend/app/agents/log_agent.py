@@ -41,4 +41,5 @@ class LogAnalysisAgent:
             important_logs=important,
             detected_errors=sorted(errors),
             suspected_causes=sorted(causes),
+            total_logs_scanned=len(logs),
         )
