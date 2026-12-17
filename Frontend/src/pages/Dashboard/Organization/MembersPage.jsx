@@ -165,7 +165,7 @@ export const MembersPage = () => {
 
     setIsInviting(true);
     try {
-      const orgId = currentOrg?.id || 'org-acme';
+      const orgId = currentOrg?.id || localStorage.getItem('selfheal_active_org_id') || 'org-acme';
       await organizationMemberService.inviteMember(orgId, {
         email: inviteEmail.trim(),
         role_code: inviteRole,
@@ -205,7 +205,7 @@ export const MembersPage = () => {
 
     setIsUpdatingRole(true);
     try {
-      const orgId = currentOrg?.id || 'org-acme';
+      const orgId = currentOrg?.id || localStorage.getItem('selfheal_active_org_id') || 'org-acme';
       const targetUserId = editingMember.user?.id || editingMember.id;
       await organizationMemberService.updateMember(orgId, targetUserId, {
         role_code: editRole,
@@ -230,7 +230,7 @@ export const MembersPage = () => {
 
     setIsDeleting(true);
     try {
-      const orgId = currentOrg?.id || 'org-acme';
+      const orgId = currentOrg?.id || localStorage.getItem('selfheal_active_org_id') || 'org-acme';
       const targetUserId = deletingMember.user?.id || deletingMember.id;
       await organizationMemberService.removeMember(orgId, targetUserId);
 

@@ -52,7 +52,30 @@ export class OrganizationMemberController {
     try {
       const user = (req as any).user;
       const orgId = req.params.id;
-      const result = await OrganizationMemberService.acceptInvitation(orgId, user.id);
+      const result = await OrganizationMemberService.acceptInvitation(
+        orgId,
+        user.id,
+        AuditService.extractRequestContext(req)
+      );
+      return ApiResponse.success(res, result.message, result, 200);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * [POST] /api/v1/organizations/:id/members/decline
+   * Từ chối lời mời tham gia tổ chức
+   */
+  public static async declineInvitation(req: Request, res: Response, next: NextFunction) {
+    try {
+      const user = (req as any).user;
+      const orgId = req.params.id;
+      const result = await OrganizationMemberService.declineInvitation(
+        orgId,
+        user.id,
+        AuditService.extractRequestContext(req)
+      );
       return ApiResponse.success(res, result.message, result, 200);
     } catch (error) {
       next(error);

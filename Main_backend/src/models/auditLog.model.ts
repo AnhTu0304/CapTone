@@ -26,6 +26,7 @@ export type AuditAction =
   | 'MEMBER_ROLE_CHANGED'
   | 'MEMBER_REMOVED'
   | 'INVITATION_REVOKED'
+  | 'INVITATION_DECLINED'
   // Cluster & Agent Governance
   | 'CLUSTER_CREATED'
   | 'CLUSTER_DELETED'

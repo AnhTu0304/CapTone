@@ -12,12 +12,18 @@ import {
   Check,
 } from 'lucide-react';
 import { personalPortalService } from '../../services/personalPortalService';
+import { useAuth } from '../../context/AuthContext';
+import { useToast } from '../../context/ToastContext';
 
 export const PersonalCompaniesPage = ({ onNavigate }) => {
   const { t } = useTranslation('portal');
+  const { user } = useAuth?.() || {};
+  const toast = useToast?.() || {};
   const [companies, setCompanies] = useState(() => personalPortalService.getMyCompanies());
   const [invitations, setInvitations] = useState(() => personalPortalService.getInvitations());
   const [activeTab, setActiveTab] = useState('joined'); // 'joined' | 'invitations'
+  const [processingInvite, setProcessingInvite] = useState(null); // { id, action: 'accept' | 'reject' }
+  const [isLeaving, setIsLeaving] = useState(false);
 
   useEffect(() => {
     let isMounted = true;
@@ -101,34 +107,78 @@ export const PersonalCompaniesPage = ({ onNavigate }) => {
   };
 
   const handleConfirmLeave = async () => {
-    if (!leaveModalOrg) return;
+    if (!leaveModalOrg || isLeaving) return;
+    setIsLeaving(true);
     try {
-      personalPortalService.leaveCompany(leaveModalOrg.id);
+      await personalPortalService.leaveCompany(leaveModalOrg.id, user?.id);
       const updatedComps = await personalPortalService.fetchMyCompanies();
       setCompanies(updatedComps || []);
       setLeaveModalOrg(null);
+      if (toast?.success) {
+        toast.success(`Đã rời khỏi tổ chức ${leaveModalOrg.name}`);
+      }
     } catch (err) {
-      alert(err.message || t('companies.leaveModal.leaveFailed'));
+      const msg = err?.data?.message || err?.message || t('companies.leaveModal.leaveFailed');
+      if (toast?.error) {
+        toast.error(msg);
+      } else {
+        alert(msg);
+      }
+    } finally {
+      setIsLeaving(false);
     }
   };
 
   const handleAcceptInvite = async (invId, orgId) => {
+    if (processingInvite) return;
+    setProcessingInvite({ id: invId, action: 'accept' });
     try {
       await personalPortalService.acceptBackendInvitation(invId, orgId);
       const [invs, comps] = await Promise.all([
         personalPortalService.fetchMyInvitations(),
         personalPortalService.fetchMyCompanies(),
       ]);
-      setInvitations(invs);
-      setCompanies(comps);
+      setInvitations(invs || []);
+      setCompanies(comps || []);
+      if (toast?.success) {
+        toast.success('Đã chấp nhận lời mời tham gia tổ chức');
+      }
     } catch (err) {
-      alert(err.message || t('companies.errors.acceptInviteFailed'));
+      const msg = err?.data?.message || err?.message || t('companies.errors.acceptInviteFailed');
+      if (toast?.error) {
+        toast.error(msg);
+      } else {
+        alert(msg);
+      }
+      // Đồng bộ lại danh sách thực tế từ server phòng trường hợp lời mời đã được xử lý trước đó
+      personalPortalService.fetchMyInvitations().then((invs) => setInvitations(invs || [])).catch(() => {});
+      personalPortalService.fetchMyCompanies().then((comps) => setCompanies(comps || [])).catch(() => {});
+    } finally {
+      setProcessingInvite(null);
     }
   };
 
-  const handleRejectInvite = (invId) => {
-    personalPortalService.respondInvitation(invId, false);
-    setInvitations(personalPortalService.getInvitations());
+  const handleRejectInvite = async (invId, orgId) => {
+    if (processingInvite) return;
+    setProcessingInvite({ id: invId, action: 'reject' });
+    try {
+      await personalPortalService.declineBackendInvitation(invId, orgId);
+      const invs = await personalPortalService.fetchMyInvitations();
+      setInvitations(invs || []);
+      if (toast?.warning) {
+        toast.warning('Đã từ chối lời mời tham gia tổ chức');
+      }
+    } catch (err) {
+      const msg = err?.data?.message || err?.message || t('companies.errors.rejectInviteFailed', 'Không thể từ chối lời mời');
+      if (toast?.error) {
+        toast.error(msg);
+      } else {
+        alert(msg);
+      }
+      personalPortalService.fetchMyInvitations().then((invs) => setInvitations(invs || [])).catch(() => {});
+    } finally {
+      setProcessingInvite(null);
+    }
   };
 
   // Filtered companies
@@ -569,6 +619,7 @@ export const PersonalCompaniesPage = ({ onNavigate }) => {
                   <div style={{ display: 'flex', gap: '10px' }}>
                     <button
                       type="button"
+                      disabled={Boolean(processingInvite)}
                       onClick={() => handleAcceptInvite(inv.id, inv.organizationId)}
                       style={{
                         flex: 1,
@@ -579,7 +630,8 @@ export const PersonalCompaniesPage = ({ onNavigate }) => {
                         border: 'none',
                         fontSize: '0.8125rem',
                         fontWeight: 700,
-                        cursor: 'pointer',
+                        cursor: processingInvite ? 'not-allowed' : 'pointer',
+                        opacity: processingInvite ? 0.65 : 1,
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
@@ -587,12 +639,17 @@ export const PersonalCompaniesPage = ({ onNavigate }) => {
                       }}
                     >
                       <Check size={16} />
-                      <span>{t('companies.invitation.accept')}</span>
+                      <span>
+                        {processingInvite?.id === inv.id && processingInvite?.action === 'accept'
+                          ? '...'
+                          : t('companies.invitation.accept')}
+                      </span>
                     </button>
 
                     <button
                       type="button"
-                      onClick={() => handleRejectInvite(inv.id)}
+                      disabled={Boolean(processingInvite)}
+                      onClick={() => handleRejectInvite(inv.id, inv.organizationId)}
                       style={{
                         padding: '9px 16px',
                         borderRadius: '8px',
@@ -601,10 +658,13 @@ export const PersonalCompaniesPage = ({ onNavigate }) => {
                         border: '1px solid #CBD5E1',
                         fontSize: '0.8125rem',
                         fontWeight: 600,
-                        cursor: 'pointer',
+                        cursor: processingInvite ? 'not-allowed' : 'pointer',
+                        opacity: processingInvite ? 0.65 : 1,
                       }}
                     >
-                      {t('companies.invitation.reject')}
+                      {processingInvite?.id === inv.id && processingInvite?.action === 'reject'
+                        ? '...'
+                        : t('companies.invitation.reject')}
                     </button>
                   </div>
                 </div>
@@ -825,6 +885,7 @@ export const PersonalCompaniesPage = ({ onNavigate }) => {
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
               <button
                 type="button"
+                disabled={isLeaving}
                 onClick={() => setLeaveModalOrg(null)}
                 style={{
                   padding: '8px 16px',
@@ -834,13 +895,15 @@ export const PersonalCompaniesPage = ({ onNavigate }) => {
                   border: '1px solid #CBD5E1',
                   fontSize: '0.8125rem',
                   fontWeight: 600,
-                  cursor: 'pointer',
+                  cursor: isLeaving ? 'not-allowed' : 'pointer',
+                  opacity: isLeaving ? 0.65 : 1,
                 }}
               >
                 {t('companies.leaveModal.cancel')}
               </button>
               <button
                 type="button"
+                disabled={isLeaving}
                 onClick={handleConfirmLeave}
                 style={{
                   padding: '8px 18px',
@@ -850,10 +913,11 @@ export const PersonalCompaniesPage = ({ onNavigate }) => {
                   border: 'none',
                   fontSize: '0.8125rem',
                   fontWeight: 700,
-                  cursor: 'pointer',
+                  cursor: isLeaving ? 'not-allowed' : 'pointer',
+                  opacity: isLeaving ? 0.65 : 1,
                 }}
               >
-                {t('companies.leaveModal.confirm')}
+                {isLeaving ? '...' : t('companies.leaveModal.confirm')}
               </button>
             </div>
           </div>

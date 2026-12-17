@@ -218,8 +218,8 @@ export const organizationMemberService = {
           return response.data;
         }
       } catch (err) {
-        if (err.status && err.data?.message) {
-          throw new Error(err.data.message);
+        if (err.status) {
+          throw new Error(err.data?.message || err.message || 'Không thể cập nhật thành viên');
         }
         console.warn('[organizationMemberService] updateMember API failed, using fallback mock:', err.message);
       }
@@ -271,8 +271,8 @@ export const organizationMemberService = {
         );
         return response?.data || { message: 'Đã loại bỏ thành viên thành công' };
       } catch (err) {
-        if (err.status && err.data?.message) {
-          throw new Error(err.data.message);
+        if (err.status) {
+          throw new Error(err.data?.message || err.message || 'Không thể loại bỏ thành viên');
         }
         console.warn('[organizationMemberService] removeMember API failed, using fallback mock:', err.message);
       }

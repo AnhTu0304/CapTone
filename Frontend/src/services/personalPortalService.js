@@ -502,16 +502,22 @@ export const personalPortalService = {
     }
   },
 
-  saveCompanies(list) {
+  saveCompanies(list, options = {}) {
+    const { broadcast = false, broadcastPayload = {} } = options || {};
     try {
       localStorage.setItem(STORAGE_COMPANIES_KEY, JSON.stringify(list));
       if (typeof window !== 'undefined' && window.dispatchEvent) {
         window.dispatchEvent(new CustomEvent('selfheal_companies_changed', { detail: list }));
       }
-      try {
-        multiTabSync.broadcast(SYNC_EVENTS.ORG_SWITCHED, { count: (list || []).length });
-      } catch {
-        // Safe fallback in test or non-browser environments
+      if (broadcast) {
+        try {
+          multiTabSync.broadcast(SYNC_EVENTS.ORG_SWITCHED, {
+            count: (list || []).length,
+            ...broadcastPayload,
+          });
+        } catch {
+          // Safe fallback in test or non-browser environments
+        }
       }
       return true;
     } catch {
@@ -531,7 +537,8 @@ export const personalPortalService = {
           website: domain || undefined,
         }),
       });
-      await this.fetchMyCompanies();
+      const updated = await this.fetchMyCompanies();
+      this.saveCompanies(updated || [], { broadcast: true, broadcastPayload: { action: 'CREATE' } });
       this.logActivity('COMPANY_CREATE', 'Tạo mới Company', `Đã tạo công ty ${name} thành công`, 'COMPANY');
       return res?.data;
     }
@@ -555,18 +562,51 @@ export const personalPortalService = {
       description: description || '',
     };
     const updated = [newOrg, ...current];
-    this.saveCompanies(updated);
+    this.saveCompanies(updated, { broadcast: true, broadcastPayload: { action: 'CREATE' } });
     this.logActivity('COMPANY_CREATE', 'Tạo mới Company', `Đã tạo công ty ${name} thành công`, 'COMPANY');
     return newOrg;
   },
 
-  leaveCompany(orgId) {
+  async leaveCompany(orgId, currentUserId) {
     const current = this.getMyCompanies();
     const target = current.find((c) => c.id === orgId);
+    const token = getAuthToken();
+
+    if (token && orgId && !orgId.startsWith('org-acme') && !orgId.startsWith('org-data') && !orgId.startsWith('org-nexus')) {
+      let resolvedUserId = currentUserId;
+      if (!resolvedUserId) {
+        try {
+          const profileRes = await request('/users/profile');
+          resolvedUserId = profileRes?.data?.id || profileRes?.id;
+        } catch {
+          // ignore
+        }
+      }
+      if (!resolvedUserId) {
+        throw new Error('Không xác định được tài khoản hiện tại để rời tổ chức');
+      }
+      await request(`/organizations/${encodeURIComponent(orgId)}/members/${encodeURIComponent(resolvedUserId)}`, {
+        method: 'DELETE',
+      });
+      try {
+        if (localStorage.getItem('selfheal_active_org_id') === orgId) {
+          localStorage.removeItem('selfheal_active_org_id');
+          localStorage.removeItem('selfheal_active_org_name');
+          localStorage.removeItem('selfheal_active_org_role');
+        }
+      } catch {
+        // ignore
+      }
+      const updated = current.filter((c) => c.id !== orgId);
+      this.saveCompanies(updated, { broadcast: true, broadcastPayload: { action: 'LEAVE', orgId } });
+      this.logActivity('COMPANY_LEAVE', 'Rời Company', `Đã rời khỏi tổ chức ${target?.name || orgId}`, 'COMPANY');
+      return true;
+    }
+
     if (!target) throw new Error('Không tìm thấy công ty để rời');
 
     const updated = current.filter((c) => c.id !== orgId);
-    this.saveCompanies(updated);
+    this.saveCompanies(updated, { broadcast: true, broadcastPayload: { action: 'LEAVE', orgId } });
     this.logActivity('COMPANY_LEAVE', 'Rời Company', `Đã rời khỏi tổ chức ${target.name}`, 'COMPANY');
     return true;
   },
@@ -658,7 +698,11 @@ export const personalPortalService = {
   },
 
   async acceptBackendInvitation(invitationId, orgId) {
-    if (orgId && !orgId.startsWith('org-data') && !orgId.startsWith('org-nexus')) {
+    const isRealBackendOrg = Boolean(
+      orgId && !orgId.startsWith('org-data') && !orgId.startsWith('org-nexus')
+    );
+
+    if (isRealBackendOrg) {
       try {
         await request(`/organizations/${encodeURIComponent(orgId)}/members/accept`, {
           method: 'POST',
@@ -667,10 +711,78 @@ export const personalPortalService = {
         console.warn('[personalPortalService] acceptBackendInvitation API failed:', err.message);
         throw err;
       }
+
+      // Xóa an toàn cache lời mời trong localStorage (không ném lỗi nếu cache đã lệch/trống)
+      try {
+        const cachedInvs = this.getInvitations();
+        const matched = cachedInvs.find((i) => i.id === invitationId || (orgId && i.organizationId === orgId));
+        const remaining = cachedInvs.filter((i) => i.id !== invitationId && (!orgId || i.organizationId !== orgId));
+        localStorage.setItem(STORAGE_INVITATIONS_KEY, JSON.stringify(remaining));
+        this.logActivity(
+          'COMPANY_JOIN',
+          'Chấp nhận lời mời tham gia',
+          `Đã tham gia vào ${matched?.organizationName || 'tổ chức'}`,
+          'COMPANY'
+        );
+      } catch {
+        // ignore cache error after backend succeeded
+      }
+
+      const updatedCompanies = await this.fetchMyCompanies().catch(() => this.getMyCompanies());
+      this.saveCompanies(updatedCompanies || [], {
+        broadcast: true,
+        broadcastPayload: { action: 'ACCEPT_INVITE', orgId },
+      });
+      return true;
     }
 
     this.respondInvitation(invitationId, true);
-    await this.fetchMyCompanies();
+    await this.fetchMyCompanies().catch(() => []);
+    return true;
+  },
+
+  async declineBackendInvitation(invitationId, orgId) {
+    const isRealBackendOrg = Boolean(
+      orgId && !orgId.startsWith('org-data') && !orgId.startsWith('org-nexus')
+    );
+
+    if (isRealBackendOrg) {
+      try {
+        await request(`/organizations/${encodeURIComponent(orgId)}/members/decline`, {
+          method: 'POST',
+        });
+      } catch (err) {
+        console.warn('[personalPortalService] declineBackendInvitation API failed:', err.message);
+        throw err;
+      }
+
+      try {
+        const cachedInvs = this.getInvitations();
+        const matched = cachedInvs.find((i) => i.id === invitationId || (orgId && i.organizationId === orgId));
+        const remaining = cachedInvs.filter((i) => i.id !== invitationId && (!orgId || i.organizationId !== orgId));
+        localStorage.setItem(STORAGE_INVITATIONS_KEY, JSON.stringify(remaining));
+        this.logActivity(
+          'COMPANY_REJECT',
+          'Từ chối lời mời',
+          `Đã từ chối lời mời từ ${matched?.organizationName || 'tổ chức'}`,
+          'COMPANY'
+        );
+      } catch {
+        // ignore cache error after backend succeeded
+      }
+
+      try {
+        multiTabSync.broadcast(SYNC_EVENTS.ORG_SWITCHED, {
+          action: 'DECLINE_INVITE',
+          orgId,
+        });
+      } catch {
+        // ignore
+      }
+      return true;
+    }
+
+    this.respondInvitation(invitationId, false);
     return true;
   },
 
@@ -1268,11 +1380,22 @@ export const personalPortalService = {
 
     try {
       const token = getAuthToken();
-      if (token) {
+      const ALLOWED_CLIENT_ACTIONS = new Set([
+        'USER_ACTION',
+        'PAGE_VIEW',
+        'DASHBOARD_VIEW',
+        'FILTER_APPLIED',
+        'REPORT_EXPORT',
+        'PROFILE_VIEW',
+        'SECURITY_CHECK',
+        'SESSION_ACTIVITY',
+      ]);
+      const normalizedAction = String(actionType || '').trim().toUpperCase();
+      if (token && ALLOWED_CLIENT_ACTIONS.has(normalizedAction)) {
         request('/users/me/activities', {
           method: 'POST',
           body: JSON.stringify({
-            action: actionType,
+            action: normalizedAction,
             title,
             description,
             category,

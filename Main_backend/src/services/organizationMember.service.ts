@@ -143,7 +143,8 @@ export class OrganizationMemberService {
    */
   public static async acceptInvitation(
     orgId: string,
-    currentUserId: string
+    currentUserId: string,
+    reqContext?: IAuditRequestContext
   ): Promise<{ message: string; organization_id: string; role_code: string; joined_at: Date }> {
     const user = await OrganizationMemberModel.findUserById(currentUserId);
     if (!user) {
@@ -171,6 +172,15 @@ export class OrganizationMemberService {
 
       if (invitationRecord) {
         await OrganizationInvitationModel.acceptAtomic(invitationRecord.id, currentUserId, client);
+        // Dọn mọi lời mời PENDING trùng lặp cũ (nếu có) cùng email & tổ chức
+        await OrganizationInvitationModel.revokePendingByEmailAndOrg(
+          user.email,
+          orgId,
+          client,
+          invitationRecord.id
+        );
+      } else {
+        await OrganizationInvitationModel.revokePendingByEmailAndOrg(user.email, orgId, client);
       }
 
       const upsertMemberQuery = `
@@ -209,12 +219,100 @@ export class OrganizationMemberService {
     }
 
     const role = roleId ? await OrganizationRoleModel.findById(roleId) : null;
+    const resolvedRoleCode = role?.code || memberInvite?.role_code || 'DEVOPS';
+
+    AuditService.record({
+      organization_id: orgId,
+      user_id: currentUserId,
+      action: 'MEMBER_JOINED',
+      status: 'SUCCESS',
+      resource_type: 'ORGANIZATION',
+      resource_id: orgId,
+      target_type: 'USER',
+      target_id: currentUserId,
+      request_id: reqContext?.request_id || null,
+      user_agent: reqContext?.user_agent || null,
+      ip_address: reqContext?.ip_address || null,
+      description: `Chấp nhận lời mời và gia nhập tổ chức ${orgName}`,
+      metadata: { organization_id: orgId, role_code: resolvedRoleCode },
+    }).catch(() => {});
 
     return {
       message: `Chào mừng bạn gia nhập tổ chức ${orgName}!`,
       organization_id: orgId,
-      role_code: role?.code || memberInvite?.role_code || 'DEVOPS',
+      role_code: resolvedRoleCode,
       joined_at: joinedAt,
+    };
+  }
+
+  /**
+   * 3b. Từ chối lời mời tham gia tổ chức
+   * Bản thân người dùng được mời thực hiện gọi API này
+   */
+  public static async declineInvitation(
+    orgId: string,
+    currentUserId: string,
+    reqContext?: IAuditRequestContext
+  ): Promise<{ success: boolean; message: string; organization_id: string }> {
+    const user = await OrganizationMemberModel.findUserById(currentUserId);
+    if (!user) {
+      throw new ApiError(401, 'Không tìm thấy thông tin tài khoản người dùng');
+    }
+
+    const memberInvite = await OrganizationMemberModel.findPendingInvite(orgId, currentUserId);
+    const invitationRecord = await OrganizationInvitationModel.findPendingByEmailAndOrg(user.email, orgId);
+
+    if (!memberInvite && !invitationRecord) {
+      throw new ApiError(404, 'Không tìm thấy lời mời đang chờ nào cho tài khoản của bạn tại tổ chức này');
+    }
+
+    const org = await OrganizationModel.findById(orgId);
+    const orgName = org?.name || memberInvite?.org_name || 'Tổ chức';
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      await OrganizationInvitationModel.declinePendingByEmailAndOrg(user.email, orgId, client);
+
+      await client.query(
+        `
+        UPDATE organization_members
+        SET status = 'REMOVED', updated_at = NOW()
+        WHERE organization_id = $1 AND user_id = $2 AND status = 'INVITED';
+        `,
+        [orgId, currentUserId]
+      );
+
+      await client.query('COMMIT');
+      await SessionRevocationService.revokeUserOrgSessions(orgId, currentUserId);
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    AuditService.record({
+      organization_id: orgId,
+      user_id: currentUserId,
+      action: 'INVITATION_DECLINED',
+      status: 'SUCCESS',
+      resource_type: 'ORGANIZATION',
+      resource_id: orgId,
+      target_type: 'USER',
+      target_id: currentUserId,
+      request_id: reqContext?.request_id || null,
+      user_agent: reqContext?.user_agent || null,
+      ip_address: reqContext?.ip_address || null,
+      description: `Từ chối lời mời tham gia tổ chức ${orgName}`,
+      metadata: { organization_id: orgId, email: user.email },
+    }).catch(() => {});
+
+    return {
+      success: true,
+      message: `Đã từ chối lời mời tham gia tổ chức ${orgName}`,
+      organization_id: orgId,
     };
   }
 
@@ -364,6 +462,12 @@ export class OrganizationMemberService {
 
     // Đánh dấu REMOVED qua OrganizationMemberModel
     await OrganizationMemberModel.setStatus(undefined, targetMember.id, 'REMOVED');
+
+    // Thu hồi đồng bộ mọi lời mời đang PENDING của user này trong tổ chức (tránh lời mời mồ côi & lỗi 409 khi mời lại)
+    const targetUser = await OrganizationMemberModel.findUserById(targetUserId);
+    if (targetUser?.email) {
+      await OrganizationInvitationModel.revokePendingByEmailAndOrg(targetUser.email, orgId);
+    }
 
     // Thu hồi quyền / session của user trong tổ chức
     await SessionRevocationService.revokeUserOrgSessions(orgId, targetUserId);

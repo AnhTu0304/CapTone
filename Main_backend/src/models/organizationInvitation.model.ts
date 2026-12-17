@@ -1,7 +1,7 @@
 import { PoolClient } from 'pg';
 import { pool } from '../config/database';
 
-export type InvitationStatus = 'PENDING' | 'ACCEPTED' | 'REVOKED' | 'EXPIRED';
+export type InvitationStatus = 'PENDING' | 'ACCEPTED' | 'REVOKED' | 'DECLINED' | 'EXPIRED';
 
 export interface IOrganizationInvitation {
   id: string;
@@ -215,6 +215,54 @@ export class OrganizationInvitationModel {
     `;
     const res = await db.query<IOrganizationInvitation>(query, [invitationId, organizationId]);
     return res.rows[0] || null;
+  }
+
+  /**
+   * Thu hồi toàn bộ lời mời đang PENDING của một email trong tổ chức
+   * (Dùng khi Owner xóa/thu hồi thành viên hoặc dọn các lời mời trùng lặp)
+   */
+  public static async revokePendingByEmailAndOrg(
+    email: string,
+    organizationId: string,
+    client?: PoolClient,
+    excludeInvitationId?: string
+  ): Promise<number> {
+    const db = client || pool;
+    const params: any[] = [email.trim(), organizationId];
+    let excludeClause = '';
+    if (excludeInvitationId) {
+      excludeClause = ' AND id != $3';
+      params.push(excludeInvitationId);
+    }
+    const query = `
+      UPDATE organization_invitations
+      SET status = 'REVOKED', updated_at = NOW()
+      WHERE LOWER(email) = LOWER($1)
+        AND organization_id = $2
+        AND status = 'PENDING'${excludeClause};
+    `;
+    const res = await db.query(query, params);
+    return res.rowCount || 0;
+  }
+
+  /**
+   * Người nhận từ chối toàn bộ lời mời đang PENDING của mình tại một tổ chức
+   */
+  public static async declinePendingByEmailAndOrg(
+    email: string,
+    organizationId: string,
+    client?: PoolClient
+  ): Promise<number> {
+    const db = client || pool;
+    const query = `
+      UPDATE organization_invitations
+      SET status = 'DECLINED', updated_at = NOW()
+      WHERE LOWER(email) = LOWER($1)
+        AND organization_id = $2
+        AND status = 'PENDING';
+    `;
+    const res = await db.query(query, [email.trim(), organizationId]);
+    return res.rowCount || 0;
   }
 
   /**

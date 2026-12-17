@@ -14,15 +14,18 @@ import {
 } from 'lucide-react';
 import { personalPortalService } from '../../services/personalPortalService';
 import { useAuth } from '../../context/AuthContext';
+import { useToast } from '../../context/ToastContext';
 import multiTabSync, { SYNC_EVENTS } from '../../services/multiTabSync';
 
 export const PersonalDashboardPage = ({ onNavigate }) => {
   const { t } = useTranslation('portal');
   const { user, isViewer, isOwner, isSuperAdmin } = useAuth?.() || {};
+  const toast = useToast?.() || {};
   const [isLoading, setIsLoading] = useState(true);
   const [apiError, setApiError] = useState(null);
   const [companies, setCompanies] = useState([]);
   const [invitations, setInvitations] = useState([]);
+  const [processingInvite, setProcessingInvite] = useState(null);
   const [activeRightTab, setActiveRightTab] = useState('notifications');
   const [summary, setSummary] = useState({
     totalCompanies: 0,
@@ -89,6 +92,8 @@ export const PersonalDashboardPage = ({ onNavigate }) => {
   };
 
   const handleAcceptInvite = async (invId) => {
+    if (processingInvite) return;
+    setProcessingInvite({ id: invId, action: 'accept' });
     try {
       const targetInv = invitations.find((i) => i.id === invId);
       if (targetInv && targetInv.organizationId) {
@@ -97,17 +102,46 @@ export const PersonalDashboardPage = ({ onNavigate }) => {
         personalPortalService.respondInvitation(invId, true);
       }
       await loadDashboardData();
+      if (toast?.success) {
+        toast.success('Đã chấp nhận lời mời tham gia tổ chức');
+      }
     } catch (e) {
-      alert(e.message || t('dashboard.errors.acceptInviteFailed'));
+      const msg = e?.data?.message || e?.message || t('dashboard.errors.acceptInviteFailed');
+      if (toast?.error) {
+        toast.error(msg);
+      } else {
+        alert(msg);
+      }
+      await loadDashboardData().catch(() => {});
+    } finally {
+      setProcessingInvite(null);
     }
   };
 
   const handleRejectInvite = async (invId) => {
+    if (processingInvite) return;
+    setProcessingInvite({ id: invId, action: 'reject' });
     try {
-      personalPortalService.respondInvitation(invId, false);
+      const targetInv = invitations.find((i) => i.id === invId);
+      if (targetInv && targetInv.organizationId) {
+        await personalPortalService.declineBackendInvitation(invId, targetInv.organizationId);
+      } else {
+        personalPortalService.respondInvitation(invId, false);
+      }
       await loadDashboardData();
+      if (toast?.warning) {
+        toast.warning('Đã từ chối lời mời tham gia tổ chức');
+      }
     } catch (e) {
-      alert(e.message || t('dashboard.errors.rejectInviteFailed'));
+      const msg = e?.data?.message || e?.message || t('dashboard.errors.rejectInviteFailed');
+      if (toast?.error) {
+        toast.error(msg);
+      } else {
+        alert(msg);
+      }
+      await loadDashboardData().catch(() => {});
+    } finally {
+      setProcessingInvite(null);
     }
   };
 
@@ -228,6 +262,7 @@ export const PersonalDashboardPage = ({ onNavigate }) => {
                 <div style={{ display: 'flex', gap: '6px' }}>
                   <button
                     type="button"
+                    disabled={Boolean(processingInvite)}
                     onClick={() => handleAcceptInvite(inv.id)}
                     style={{
                       padding: '5px 10px',
@@ -237,13 +272,17 @@ export const PersonalDashboardPage = ({ onNavigate }) => {
                       fontSize: '0.75rem',
                       fontWeight: 700,
                       border: 'none',
-                      cursor: 'pointer',
+                      cursor: processingInvite ? 'not-allowed' : 'pointer',
+                      opacity: processingInvite ? 0.65 : 1,
                     }}
                   >
-                    {t('dashboard.invitations.accept')}
+                    {processingInvite?.id === inv.id && processingInvite?.action === 'accept'
+                      ? '...'
+                      : t('dashboard.invitations.accept')}
                   </button>
                   <button
                     type="button"
+                    disabled={Boolean(processingInvite)}
                     onClick={() => handleRejectInvite(inv.id)}
                     style={{
                       padding: '5px 10px',
@@ -253,10 +292,13 @@ export const PersonalDashboardPage = ({ onNavigate }) => {
                       fontSize: '0.75rem',
                       fontWeight: 600,
                       border: '1px solid #CBD5E1',
-                      cursor: 'pointer',
+                      cursor: processingInvite ? 'not-allowed' : 'pointer',
+                      opacity: processingInvite ? 0.65 : 1,
                     }}
                   >
-                    {t('dashboard.invitations.reject')}
+                    {processingInvite?.id === inv.id && processingInvite?.action === 'reject'
+                      ? '...'
+                      : t('dashboard.invitations.reject')}
                   </button>
                 </div>
               </div>

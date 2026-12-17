@@ -176,6 +176,8 @@ export class OrganizationMemberModel {
       conditions.push(`om.status = $${paramIndex}`);
       params.push(filter.status);
       paramIndex++;
+    } else {
+      conditions.push(`om.status != 'REMOVED'`);
     }
 
     if (filter.role) {
@@ -266,6 +268,8 @@ export class OrganizationMemberModel {
       conditions.push(`om.status = $${paramIndex}`);
       params.push(filter.status);
       paramIndex++;
+    } else {
+      conditions.push(`om.status != 'REMOVED'`);
     }
 
     if (filter.role) {

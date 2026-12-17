@@ -207,6 +207,21 @@ router.post(
 );
 
 /**
+ * [POST] /api/v1/organizations/:id/members/decline (và alias /reject) - Từ chối lời mời tham gia tổ chức
+ * Người nhận lời mời tự gọi API này bằng token của chính mình
+ */
+router.post(
+  '/:id/members/decline',
+  validate(orgMemberIdOnlySchema),
+  OrganizationMemberController.declineInvitation
+);
+router.post(
+  '/:id/members/reject',
+  validate(orgMemberIdOnlySchema),
+  OrganizationMemberController.declineInvitation
+);
+
+/**
  * [PUT] /api/v1/organizations/:id/members/:userId - Cập nhật vai trò / trạng thái thành viên
  * Bảo vệ: Chỉ SME_OWNER của tổ chức hoặc SUPER_ADMIN mới có quyền cập nhật
  */
